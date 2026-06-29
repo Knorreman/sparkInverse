@@ -55,7 +55,8 @@ lazy val bench = (project in file("bench"))
     run / javaOptions ++= Seq(
       "-Xmx32g",
       "-Dspark.driver.memory=32g",
-      "-Dspark.executor.memory=32g"
+      "-Dspark.executor.memory=32g",
+      "-Dspark.driver.maxResultSize=4g"
     ),
     run / envVars ++= {
       val threads = sys.props.getOrElse("sparkInverse.openblasThreads", "1")

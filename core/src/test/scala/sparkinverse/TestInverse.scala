@@ -3,6 +3,7 @@ package sparkinverse
 import breeze.linalg.{DenseMatrix => BDM, inv => BINV, pinv => PBINV}
 import org.apache.spark.mllib.linalg.{DenseMatrix, Matrix}
 import org.apache.spark.mllib.linalg.distributed.{BlockMatrix, CoordinateMatrix, MatrixEntry}
+import org.apache.spark.storage.StorageLevel
 import org.apache.spark.{SparkConf, SparkContext}
 import org.scalatest.funsuite.AnyFunSuite
 import sparkinverse.api.{AlphaStrategy, IterativeInverseConfig, PseudoInverseSide, RecursiveInverseConfig}
@@ -167,6 +168,33 @@ class TestInverse extends AnyFunSuite {
     val config = RecursiveInverseConfig(limit = 1, midSplits = 1, useCheckpoints = false)
     val inverse = matrix.inverse(config)
     assert(testMatrixSimilarity(inverse.toLocalMatrix(), expected, 1e-10))
+  }
+
+  test("localInverse preserves block structure when n > blockSize") {
+    // Regression: luInverse previously returned a single n×n block even when
+    // blockSize < n, which silently broke downstream multiplications.
+    val n = 128
+    val blockSize = 64
+    val entries = sc.parallelize((0 until n).flatMap { i =>
+      (0 until n).map(j => MatrixEntry(i.toLong, j.toLong, if (i == j) (n + 1).toDouble else 1.0))
+    }, 2)
+    val cm = new CoordinateMatrix(entries, n.toLong, n.toLong)
+    val lambdaI = MatrixInternals.eyeCoordinateMatrix(n.toLong, 100.0, StorageLevel.MEMORY_AND_DISK_SER, cm)
+    val reg = cm.add(lambdaI)
+    val bm = reg.toBlockMatrix(blockSize, blockSize)
+    val inv = new BlockMatrixOps(bm).localInverse()
+    val blocks = inv.blocks.collect()
+    // Every block must be at most blockSize×blockSize.
+    blocks.foreach { case (_, m) =>
+      assert(m.numRows <= blockSize, s"Block has ${m.numRows} rows > $blockSize")
+      assert(m.numCols <= blockSize, s"Block has ${m.numCols} cols > $blockSize")
+    }
+    // Result must satisfy inv * original ≈ I.
+    val product = inv.multiply(bm, 1)
+    val expected = breezeToDenseMatrix(BINV(denseMatrixToBreeze(bm)))
+    assert(testMatrixSimilarity(inv.toLocalMatrix(), expected, 1e-8))
+    assert(testMatrixSimilarity(product.toLocalMatrix(),
+      new DenseMatrix(n, n, Array.tabulate(n * n)(k => if (k / n == k % n) 1.0 else 0.0)), 1e-6))
   }
 
   test("coordinate local inverse and syntax methods") {
