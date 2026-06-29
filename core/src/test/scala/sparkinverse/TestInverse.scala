@@ -1094,4 +1094,88 @@ class TestInverse extends AnyFunSuite {
     assert(result.numCols() == matrix.numCols())
   }
 
+  test("executor leaf inverse triggers fewer driver actions than driver leaf inverse") {
+    // A/B comparison of the leaf-inversion strategy. With driverLeafInverse=true
+    // the original behaviour is used: every recursion leaf calls localInverse()
+    // -> toLocalMatrix() -> blocks.collect(), i.e. one driver action per leaf.
+    // With driverLeafInverse=false (default) leaves are inverted on a single
+    // executor inside mapPartitions, so no per-leaf collect job is started.
+    //
+    // Both paths still share the mllib BlockMatrix.multiply calls (which
+    // internally collect block layouts via simulateMultiply), so the absolute
+    // job counts are non-zero in both cases; what matters is that the executor
+    // path starts strictly fewer Spark jobs than the driver path.
+    import java.util.concurrent.atomic.AtomicInteger
+
+    val n = 32
+    val blockSize = 2
+    val blocks = (for {
+      i <- 0 until n by blockSize
+      j <- 0 until n by blockSize
+      bi = i / blockSize
+      bj = j / blockSize
+    } yield {
+      val blockRows = math.min(blockSize, n - i)
+      val blockCols = math.min(blockSize, n - j)
+      val data = Array.tabulate(blockRows * blockCols) { idx =>
+        val row = idx % blockRows
+        val col = idx / blockRows
+        if (bi == bj && row == col) 12.0
+        else if (bi == bj) 0.2
+        else 0.01 * (1 + bi + bj + row + col)
+      }
+      ((bi, bj), new DenseMatrix(blockRows, blockCols, data))
+    }).toSeq
+
+    def buildMatrix(): BlockMatrix =
+      new BlockMatrix(sc.parallelize(blocks, numPartitions), blockSize, blockSize)
+
+    def countJobsDuringInverse(driverLeaf: Boolean): Int = {
+      val matrix = buildMatrix()
+      val jobCount = new AtomicInteger(0)
+      val listener = new org.apache.spark.scheduler.SparkListener {
+        override def onJobStart(jobStart: org.apache.spark.scheduler.SparkListenerJobStart): Unit = {
+          jobCount.incrementAndGet()
+          ()
+        }
+      }
+      sc.addSparkListener(listener)
+      try {
+        val config = RecursiveInverseConfig(
+          limit = 2,
+          midSplits = 1,
+          useCheckpoints = false,
+          minBlockSizeForPersistence = 1000000,
+          driverLeafInverse = driverLeaf
+        )
+        val inverse = matrix.inverse(config)
+        // Force materialization of the result so any lazily-folded leaf work is
+        // accounted for under the executor path as well (kept out of the count
+        // comparison by capturing the count right after inverse() returns).
+        val jobsAfterInverse = jobCount.get()
+        // Touch the result to make sure both paths actually computed it.
+        val local = inverse.toLocalMatrix()
+        assert(local.numRows == n && local.numCols == n)
+        jobsAfterInverse
+      } finally {
+        sc.removeSparkListener(listener)
+      }
+    }
+
+    val jobsDriver = countJobsDuringInverse(driverLeaf = true)
+    val jobsExecutor = countJobsDuringInverse(driverLeaf = false)
+    info(s"driverLeafInverse=true  -> $jobsDriver Spark jobs during inverse()")
+    info(s"driverLeafInverse=false -> $jobsExecutor Spark jobs during inverse()")
+    assert(jobsExecutor < jobsDriver,
+      s"Executor leaf inverse should start fewer jobs than driver leaf inverse, " +
+        s"got executor=$jobsExecutor vs driver=$jobsDriver")
+    // Correctness sanity on the executor path result.
+    val matrix = buildMatrix()
+    val inverse = matrix.inverse(RecursiveInverseConfig(
+      limit = 2, midSplits = 1, useCheckpoints = false,
+      minBlockSizeForPersistence = 1000000, driverLeafInverse = false))
+    val product = matrix.multiply(inverse, 1)
+    assert(testMatrixSimilarity(product.toLocalMatrix(), identityBlockMatrix(n).toLocalMatrix(), 1e-6))
+  }
+
 }

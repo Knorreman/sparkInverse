@@ -68,7 +68,18 @@ final case class RecursiveInverseConfig(
     * Only affects `pseudoInverse`, not `inverse`.
     * Default 0.0 preserves standard Moore-Penrose behavior.
     */
-  regularizationLambda: Double = 0.0
+  regularizationLambda: Double = 0.0,
+
+  /** When true, invert the small base-case / leaf matrices on the driver via
+    * `localInverse()` (collecting blocks to the driver), which is the original
+    * behaviour and triggers one driver action per leaf. When false (default),
+    * leaves are inverted on a single executor inside the RDD DAG via
+    * `BlockMatrixOps.localInverseOnExecutor`, so no per-leaf driver action is
+    * triggered and the whole recursion stays lazy.
+    *
+    * Kept primarily as an A/B switch for benchmarking and regression checks.
+    */
+  driverLeafInverse: Boolean = false
 )
 
 final case class IterativeInverseConfig(

@@ -34,6 +34,107 @@ private[block] object BlockMatrixOps {
     }
     new DenseMatrix(left.numRows, left.numCols, summed).asInstanceOf[Matrix]
   }
+
+  // ── Executor-side dense inversion helpers ──────────────────────────────────
+  // These operate on plain column-major flat arrays so they can run inside a
+  // single Spark task (mapPartitions) on one executor, with no driver collect.
+
+  /** LU inversion of a column-major n×n matrix. Throws IllegalArgumentException
+    * on singular / near-singular input (mirrors `BlockMatrixOps.luInverse`).
+    */
+  private[block] def invertDenseLu(colMajor: Array[Double], n: Int): Array[Double] = {
+    import org.apache.commons.math3.linear.{Array2DRowRealMatrix, LUDecomposition}
+    val rows = Array.tabulate(n) { i =>
+      Array.tabulate(n)(j => colMajor(i + j * n))
+    }
+    val realMatrix = new Array2DRowRealMatrix(rows, false)
+    val lu = new LUDecomposition(realMatrix, 1e-12)
+    if (!lu.getSolver.isNonSingular) {
+      throw new IllegalArgumentException(
+        s"Matrix is singular or near-singular (LU pivot threshold 1e-12). Matrix size: ${n}x${n}. " +
+          s"Consider using SVD inverse or pseudo-inverse.")
+    }
+    val invRows = lu.getSolver.getInverse.getData
+    val out = new Array[Double](n * n)
+    var i = 0
+    while (i < n) {
+      val rowI = invRows(i)
+      var j = 0
+      while (j < n) {
+        out(i + j * n) = rowI(j)
+        j += 1
+      }
+      i += 1
+    }
+    out
+  }
+
+  /** SVD (pseudo-)inversion of a column-major n×n matrix via commons-math.
+    * Does NOT throw on singular matrices; returns the Moore–Penrose
+    * pseudo-inverse (tiny singular values are zeroed by the solver threshold).
+    */
+  private[block] def invertDenseSvd(colMajor: Array[Double], n: Int): Array[Double] = {
+    import org.apache.commons.math3.linear.{Array2DRowRealMatrix, SingularValueDecomposition}
+    val rows = Array.tabulate(n) { i =>
+      Array.tabulate(n)(j => colMajor(i + j * n))
+    }
+    val realMatrix = new Array2DRowRealMatrix(rows, false)
+    val svd = new SingularValueDecomposition(realMatrix)
+    val invRows = svd.getSolver.getInverse.getData
+    val out = new Array[Double](n * n)
+    var i = 0
+    while (i < n) {
+      val rowI = invRows(i)
+      var j = 0
+      while (j < n) {
+        out(i + j * n) = rowI(j)
+        j += 1
+      }
+      i += 1
+    }
+    out
+  }
+
+  /** Invert a column-major n×n matrix: LU first, SVD fallback.
+    * Mirrors the semantics of `BlockMatrixOps.localInverse` but runs entirely
+    * locally (no Spark). Never throws: singular matrices fall back to the SVD
+    * pseudo-inverse.
+    */
+  private[block] def invertDense(colMajor: Array[Double], n: Int): Array[Double] =
+    try invertDenseLu(colMajor, n)
+    catch { case _: IllegalArgumentException => invertDenseSvd(colMajor, n) }
+
+  /** Slice a column-major n×n inverse array back into (rowsPerBlock ×
+    * colsPerBlock) blocks, preserving the input block structure (including
+    * partial edge blocks). Used by both the driver-side `luInverse` slicing
+    * and the executor-side leaf inversion.
+    */
+  private[block] def sliceColumnMajorToBlocks(inv: Array[Double], n: Int,
+                                               rowsPerBlock: Int, colsPerBlock: Int): Seq[((Int, Int), Matrix)] = {
+    val numRowBlocks = (n + rowsPerBlock - 1) / rowsPerBlock
+    val numColBlocks = (n + colsPerBlock - 1) / colsPerBlock
+    (0 until numRowBlocks).flatMap { bi =>
+      val rStart = bi * rowsPerBlock
+      val rEnd = math.min(rStart + rowsPerBlock, n)
+      (0 until numColBlocks).map { bj =>
+        val cStart = bj * colsPerBlock
+        val cEnd = math.min(cStart + colsPerBlock, n)
+        val blockRows = rEnd - rStart
+        val blockCols = cEnd - cStart
+        val blockData = new Array[Double](blockRows * blockCols)
+        var jj = 0
+        while (jj < blockCols) {
+          var ii = 0
+          while (ii < blockRows) {
+            blockData(ii + jj * blockRows) = inv((rStart + ii) + (cStart + jj) * n)
+            ii += 1
+          }
+          jj += 1
+        }
+        ((bi, bj), new DenseMatrix(blockRows, blockCols, blockData).asInstanceOf[Matrix])
+      }
+    }
+  }
 }
 
 final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
@@ -165,7 +266,14 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
       if (partitionBlockSize > recurseThresholdInBlocks) {
         new BlockMatrixOps(partition).inverseInternal(config, depth + 1)
       } else {
-        new BlockMatrixOps(partition).localInverse()
+        // Leaf of the recursion. By default invert the small matrix on a single
+        // executor inside the RDD DAG (no driver collect), keeping the whole
+        // recursion lazy. `driverLeafInverse` falls back to the original
+        // driver-side `localInverse()` for A/B comparison.
+        if (config.driverLeafInverse)
+          new BlockMatrixOps(partition).localInverse()
+        else
+          new BlockMatrixOps(partition).localInverseOnExecutor()
       }
     persistAndTrack(withName(inv, name), config.useCheckpoints)
   }
@@ -294,6 +402,72 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
     }
   }
 
+  /** Invert this (small, square) BlockMatrix entirely on a single executor,
+    * inside the RDD DAG, WITHOUT triggering a driver action.
+    *
+    * All blocks are brought to one partition (repartition(1) when the blocks
+    * are spread across more than one partition), then a single `mapPartitions`
+    * task assembles the full n×n matrix, inverts it locally (LU with an SVD
+    * pseudo-inverse fallback), and re-emits the result as blocks with the SAME
+    * block sizing as the input.
+    *
+    * The returned BlockMatrix is lazy: no `toLocalMatrix`/`collect` happens on
+    * the driver. This is what the recursive inverse uses at its leaves so the
+    * whole recursion builds a single DAG and materializes via at most one final
+    * action, instead of one driver action per leaf.
+    */
+  private[block] def localInverseOnExecutor(): BlockMatrix = {
+    val rowsPerBlock = matrix.rowsPerBlock
+    val colsPerBlock = matrix.colsPerBlock
+    val nRows = matrix.numRows()
+    val nCols = matrix.numCols()
+    require(nRows == nCols,
+      s"Matrix must be square for inversion. Found ${nRows} rows and ${nCols} columns.")
+    require(rowsPerBlock == colsPerBlock,
+      s"Block dimensions must be square. Found rowsPerBlock=${rowsPerBlock} and colsPerBlock=${colsPerBlock}.")
+    val n = nRows.toInt
+
+    val blocks = matrix.blocks
+    // Bring all blocks to a single partition so one executor can invert the
+    // whole matrix. repartition(1) is a shuffle *transformation* (not an
+    // action), so no driver collect occurs. Skip the shuffle when the blocks
+    // are already in a single partition.
+    val singlePartition =
+      if (blocks.getNumPartitions <= 1) blocks
+      else blocks.repartition(1)
+
+    val nCapture = n
+    val rpbCapture = rowsPerBlock
+    val cpbCapture = colsPerBlock
+    val invertedBlocks = singlePartition.mapPartitions { iter =>
+      val collected = iter.toArray
+      val full = new Array[Double](nCapture * nCapture)
+      var idx = 0
+      while (idx < collected.length) {
+        val ((bi, bj), m) = collected(idx)
+        val rStart = bi * rpbCapture
+        val cStart = bj * cpbCapture
+        val arr = m.toArray
+        val mRows = m.numRows
+        val mCols = m.numCols
+        var c = 0
+        while (c < mCols) {
+          var r = 0
+          while (r < mRows) {
+            full((rStart + r) + (cStart + c) * nCapture) = arr(r + c * mRows)
+            r += 1
+          }
+          c += 1
+        }
+        idx += 1
+      }
+      val inv = BlockMatrixOps.invertDense(full, nCapture)
+      BlockMatrixOps.sliceColumnMajorToBlocks(inv, nCapture, rpbCapture, cpbCapture).iterator
+    }
+
+    new BlockMatrix(invertedBlocks, rowsPerBlock, colsPerBlock, nRows, nCols)
+  }
+
   def negate(): BlockMatrix = {
     val newBlocks = matrix.blocks.map { case ((i, j), mat) =>
       ((i, j), MatrixInternals.scaleDenseCopy(mat, -1.0))
@@ -314,7 +488,12 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
     val midSplits = effectiveMidDimSplits(config.midSplits)
     val numBlockCols = ((matrix.numCols() + colsPerBlock - 1) / colsPerBlock).toInt
     if (matrix.numRows() <= config.limit || numBlockCols <= 1) {
-      return localInverse()
+      // Base case: the matrix is small enough to invert on a single executor.
+      // Route through localInverseOnExecutor so that even the top-level base
+      // case stays inside the RDD DAG (no driver collect), consistent with the
+      // recursive leaves. `driverLeafInverse` selects the original driver
+      // path for A/B comparison.
+      return if (config.driverLeafInverse) localInverse() else localInverseOnExecutor()
     }
     val m = (numBlockCols + 1) / 2
     val splitSize = math.min(matrix.numRows(), m.toLong * rowsPerBlock)
