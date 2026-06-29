@@ -1,11 +1,11 @@
 package sparkinverse.block
 
-import org.apache.spark.HashPartitioner
+import org.apache.spark.{HashPartitioner, Partitioner}
 import org.apache.spark.mllib.linalg.distributed.{BlockMatrix, CoordinateMatrix, MatrixEntry}
 import org.apache.spark.mllib.linalg.{DenseMatrix, DenseVector, Matrix, SparseMatrix}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.storage.StorageLevel
-import sparkinverse.api.{AlphaStrategy, IterativeInverseConfig, PseudoInverseSide, RecursiveInverseConfig}
+import sparkinverse.api.{AlphaStrategy, IterativeInverseConfig, MultiplyStrategy, PseudoInverseSide, RecursiveInverseConfig}
 import sparkinverse.core.MatrixInternals
 
 import scala.collection.mutable
@@ -135,6 +135,48 @@ private[block] object BlockMatrixOps {
       }
     }
   }
+
+  /** Minimal 2D grid partitioner (mirrors Spark MLlib's `GridPartitioner`, which
+    * is `private[distributed]` and therefore not reusable from this package).
+    *
+    * Tiles a `rows x cols` block grid into cells of `rowsPerPart x colsPerPart`
+    * blocks; `getPartition((i, j))` returns the cell id. For convenience it also
+    * accepts a bare `Int` key and returns it unchanged, so the same partitioner
+    * can cogroup records already keyed by cell id (identity).
+    */
+  final class GridPartitioner2(
+      val rows: Int, val cols: Int, val rowsPerPart: Int, val colsPerPart: Int) extends Partitioner {
+    val rowPartitions: Int = (rows + rowsPerPart - 1) / rowsPerPart
+    val colPartitions: Int = (cols + colsPerPart - 1) / colsPerPart
+    override val numPartitions: Int = rowPartitions * colPartitions
+    override def getPartition(key: Any): Int = key match {
+      case k: Int            => k
+      case (i: Int, j: Int)  => (i / rowsPerPart) * colPartitions + (j / colsPerPart)
+      case _                 => throw new IllegalArgumentException(s"Unsupported key $key")
+    }
+  }
+
+  object GridPartitioner2 {
+    /** Build a balanced 2D grid partitioner with roughly `numPartitions` cells. */
+    def apply(rows: Int, cols: Int, numPartitions: Int): GridPartitioner2 = {
+      require(rows > 0 && cols > 0 && numPartitions > 0,
+        s"rows=$rows cols=$cols numPartitions=$numPartitions must all be > 0")
+      val totalCells = rows.toLong * cols.toLong
+      val target = math.max(1, math.min(numPartitions.toLong, totalCells).toInt)
+      // Balance the grid around sqrt(target), weighted by the grid aspect ratio.
+      val rp = math.max(1, math.min(rows, math.round(math.sqrt(target.toDouble * rows / cols)).toInt))
+      val cp = math.max(1, math.min(cols, math.ceil(target.toDouble / rp).toInt))
+      val rowsPerPart = (rows + rp - 1) / rp
+      val colsPerPart = (cols + cp - 1) / cp
+      new GridPartitioner2(rows, cols, rowsPerPart, colsPerPart)
+    }
+  }
+
+  /** Carrier for a block routed to a grid partition in `multiplyGridPartitioned`.
+    * `idxA`/`idxB` carry the indices that matter per role: left (i, j) ->
+    * (idxA=i, idxB=j); right (j, k) -> (idxA=k, idxB=j).
+    */
+  final case class GridTaggedBlock(isLeft: Boolean, idxA: Int, idxB: Int, block: Matrix)
 }
 
 final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
@@ -512,11 +554,18 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
     persistAndTrack(h, config.useCheckpoints, shouldPersist(h, persistThreshold))
 
     val recurseThresholdInBlocks = math.max(1, config.limit / colsPerBlock)
-    // Local multiply selector: collect-free by default, MLlib multiply when
-    // `useMllibMultiply` is set (A/B benchmarking).
+    // Local multiply selector. Default Auto picks Grid when its per-partition
+    // working set is small enough, else CollectFree; Mllib is the collect-based
+    // baseline for A/B benchmarking.
     def mul(left: BlockMatrix, right: BlockMatrix): BlockMatrix =
-      if (config.useMllibMultiply) left.multiply(right, midSplits)
-      else multiplyCollectFree(left, right, midSplits)
+      config.multiplyStrategy match {
+        case MultiplyStrategy.Mllib      => left.multiply(right, midSplits)
+        case MultiplyStrategy.CollectFree => multiplyCollectFreeShuffle(left, right, midSplits)
+        case MultiplyStrategy.Grid       => multiplyGridPartitioned(left, right, midSplits)
+        case MultiplyStrategy.Auto       =>
+          if (preferGridMultiply(left, right, midSplits)) multiplyGridPartitioned(left, right, midSplits)
+          else multiplyCollectFreeShuffle(left, right, midSplits)
+      }
 
     val eInv = invertPartition(e, m, recurseThresholdInBlocks, config, depth, "E_inv")
     val geInv = withName(mul(g, eInv), "GE_inv")
@@ -684,18 +733,15 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
     new BlockMatrix(newBlocks, source.rowsPerBlock, source.colsPerBlock, source.numRows(), source.numCols())
   }
 
-  /** General (non-square) block matrix multiply that stays entirely inside the
-    * RDD DAG: NO driver action is triggered. This is the same shuffle pattern
-    * as `squareMultiply` (flatMap -> partitionBy -> mapPartitions -> reduceByKey)
-    * but takes two distinct operands, so it can replace
-    * `org.apache.spark.mllib.linalg.distributed.BlockMatrix.multiply`, whose
-    * `simulateMultiply` collects block layouts to the driver (2 collects per
-    * multiply => one Spark job per operand). Computing the partition counts
-    * analytically from the known block-grid dimensions avoids those collects.
+  /** Two-shuffle collect-free general block multiply (CollectFree strategy).
+    * Same shuffle pattern as `squareMultiply` (flatMap -> partitionBy(mid) ->
+    * mapPartitions -> reduceByKey). No driver action, but two shuffle stages and
+    * a reduceByKey over all (i,k) partials. Kept for A/B benchmarking against
+    * `multiplyGridPartitioned`.
     *
     * Requires `left.colsPerBlock == right.rowsPerBlock` (inner block dimension).
     */
-  private def multiplyCollectFree(left: BlockMatrix, right: BlockMatrix, midSplits: Int): BlockMatrix = {
+  private def multiplyCollectFreeShuffle(left: BlockMatrix, right: BlockMatrix, midSplits: Int): BlockMatrix = {
     require(left.colsPerBlock == right.rowsPerBlock,
       s"Inner block dimension mismatch: left.colsPerBlock=${left.colsPerBlock} vs right.rowsPerBlock=${right.rowsPerBlock}")
     require(left.numCols() == right.numRows(),
@@ -748,6 +794,113 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
     val newBlocks = partialProducts.reduceByKey(outputPartitioner,
       (l, r) => BlockMatrixOps.addBlocks(l, r))
     new BlockMatrix(newBlocks, left.rowsPerBlock, right.colsPerBlock, left.numRows(), right.numCols())
+  }
+
+  /** Heuristic for the Auto strategy: prefer the single-shuffle Grid multiply
+    * when the estimated per-partition working set (left row-band + right
+    * col-band blocks) fits comfortably in memory; otherwise the two-shuffle
+    * CollectFree path avoids Grid's block replication and lower per-task memory.
+    * Threshold is conservative so a cluster with many concurrent tasks per
+    * executor does not blow the heap.
+    */
+  private def preferGridMultiply(left: BlockMatrix, right: BlockMatrix, midSplits: Int): Boolean = {
+    val lRowBlocks = ((left.numRows() + left.rowsPerBlock - 1) / left.rowsPerBlock).toInt
+    val lColBlocks = ((left.numCols() + left.colsPerBlock - 1) / left.colsPerBlock).toInt
+    val rColBlocks = ((right.numCols() + right.colsPerBlock - 1) / right.colsPerBlock).toInt
+    val basePartitions = math.max(left.blocks.getNumPartitions, right.blocks.getNumPartitions)
+    val numPartitions = math.max(1, basePartitions * math.max(1, midSplits))
+    val gp = BlockMatrixOps.GridPartitioner2.apply(lRowBlocks, rColBlocks, numPartitions)
+    val perPartBlocks = gp.rowsPerPart.toLong * lColBlocks + gp.colsPerPart.toLong * lColBlocks
+    val blockBytes = left.rowsPerBlock.toLong * left.colsPerBlock * 8L
+    val perPartBytes = perPartBlocks * blockBytes
+    // ~128 MiB per partition working set.
+    perPartBytes <= 128L * 1024L * 1024L
+  }
+
+  /** SUMMA-style 2D grid multiply (Grid strategy), one shuffle stage, no driver
+    * action and no final reduceByKey.
+    *
+    * Uses MLlib's `GridPartitioner` to tile the OUTPUT block grid (lRowBlocks x
+    * rColBlocks) into a 2D array of partitions. Each left block (i, j) is
+    * replicated to every partition in output-row i, and each right block (j, k)
+    * to every partition in output-col k. A `cogroup` by grid partition then
+    * brings, for each output tile, all A[i, *] and B[*, k] together so every
+    * output block (i, k) is computed in exactly one partition (sum over j).
+    *
+    * Compared to `multiplyCollectFreeShuffle` this is a single shuffle and moves
+    * O(n^2 * sqrt(P)) block-records instead of O(n^3) partials.
+    *
+    * Requires `left.colsPerBlock == right.rowsPerBlock` (inner block dimension).
+    */
+  private def multiplyGridPartitioned(left: BlockMatrix, right: BlockMatrix, midSplits: Int): BlockMatrix = {
+    require(left.colsPerBlock == right.rowsPerBlock,
+      s"Inner block dimension mismatch: left.colsPerBlock=${left.colsPerBlock} vs right.rowsPerBlock=${right.rowsPerBlock}")
+    require(left.numCols() == right.numRows(),
+      s"Inner matrix dimension mismatch: left.numCols=${left.numCols()} vs right.numRows=${right.numRows()}")
+    require(midSplits >= 1, s"midSplits must be >= 1, got $midSplits")
+
+    val lRowBlocks = ((left.numRows() + left.rowsPerBlock - 1) / left.rowsPerBlock).toInt
+    val rColBlocks = ((right.numCols() + right.colsPerBlock - 1) / right.colsPerBlock).toInt
+
+    val basePartitions = math.max(left.blocks.getNumPartitions, right.blocks.getNumPartitions)
+    val numPartitions = math.max(1, basePartitions * math.max(1, midSplits))
+    val gridPart = BlockMatrixOps.GridPartitioner2.apply(lRowBlocks, rColBlocks, numPartitions)
+
+    // For each output row i, the distinct partitions in its row-band; for each
+    // output col k, the distinct partitions in its col-band. A left block (i, j)
+    // must reach every partition handling some (i, k); a right block (j, k) every
+    // partition handling some (i, k).
+    val rowBandPartitions: Array[Array[Int]] = Array.tabulate(lRowBlocks) { i =>
+      (0 until rColBlocks).iterator.map(k => gridPart.getPartition((i, k))).toArray.distinct
+    }
+    val colBandPartitions: Array[Array[Int]] = Array.tabulate(rColBlocks) { k =>
+      (0 until lRowBlocks).iterator.map(i => gridPart.getPartition((i, k))).toArray.distinct
+    }
+
+    val rowBandBcast = left.blocks.sparkContext.broadcast(rowBandPartitions)
+    val colBandBcast = left.blocks.sparkContext.broadcast(colBandPartitions)
+
+    // Tag left blocks (i, j) with their row-band partitions and right blocks
+    // (j, k) with their col-band partitions, then group by partition id. Using a
+    // case class gives a clean ClassTag for groupByKey. For left we store
+    // (idxA=i, idxB=j); for right (idxA=k, idxB=j) so the per-partition step can
+    // key lefts by i and rights by k.
+    val leftTagged: RDD[(Int, BlockMatrixOps.GridTaggedBlock)] = left.blocks.flatMap { case ((i, j), blk) =>
+      rowBandBcast.value(i).iterator.map(p => (p, BlockMatrixOps.GridTaggedBlock(isLeft = true, idxA = i, idxB = j, blk)))
+    }
+    val rightTagged: RDD[(Int, BlockMatrixOps.GridTaggedBlock)] = right.blocks.flatMap { case ((j, k), blk) =>
+      colBandBcast.value(k).iterator.map(p => (p, BlockMatrixOps.GridTaggedBlock(isLeft = false, idxA = k, idxB = j, blk)))
+    }
+
+    val productBlocks = leftTagged.union(rightTagged).groupByKey(gridPart).flatMap { case (_, blocks) =>
+      val leftByI = mutable.HashMap.empty[Int, mutable.HashMap[Int, Matrix]]
+      val rightByK = mutable.HashMap.empty[Int, mutable.HashMap[Int, Matrix]]
+      blocks.foreach { tb =>
+        if (tb.isLeft) {
+          leftByI.getOrElseUpdate(tb.idxA, mutable.HashMap.empty[Int, Matrix]).put(tb.idxB, tb.block)
+        } else {
+          rightByK.getOrElseUpdate(tb.idxA, mutable.HashMap.empty[Int, Matrix]).put(tb.idxB, tb.block)
+        }
+      }
+      // Each output block (i, k) in this grid tile is computed exactly once:
+      // C(i, k) = sum_j A(i, j) * B(j, k).
+      (for (i <- leftByI.keys; k <- rightByK.keys) yield {
+        val aRow = leftByI(i)
+        val bCol = rightByK(k)
+        var acc: Matrix = null
+        aRow.foreach { case (j, a) =>
+          bCol.get(j) match {
+            case Some(b) =>
+              val prod = BlockMatrixOps.multiplyBlocks(a, b)
+              acc = if (acc == null) prod else BlockMatrixOps.addBlocks(acc, prod)
+            case None =>
+          }
+        }
+        ((i, k), acc)
+      }).filter { case (_, m) => m != null }.iterator
+    }
+
+    new BlockMatrix(productBlocks, left.rowsPerBlock, right.colsPerBlock, left.numRows(), right.numCols())
   }
 
   private[sparkinverse] def squareBlocks(midSplits: Int): BlockMatrix =

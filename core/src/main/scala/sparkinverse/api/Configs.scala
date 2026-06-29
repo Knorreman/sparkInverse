@@ -55,6 +55,45 @@ object AlphaStrategy {
   case object Adaptive extends AlphaStrategy
 }
 
+// ── Block-multiply strategy for the recursive inverse ───────────────────────
+//
+// `inverseInternal` performs several block matrix multiplies per recursion
+// node. Spark MLlib's `BlockMatrix.multiply` collects block layouts to the
+// driver via `simulateMultiply` (2 driver actions per multiply), which is the
+// dominant source of "many small tasks". The alternatives below stay inside the
+// RDD DAG (no driver action).
+//
+sealed trait MultiplyStrategy
+
+object MultiplyStrategy {
+  /** Spark MLlib `BlockMatrix.multiply`. Collects block layouts to the driver
+    * (2 driver actions per multiply). Baseline for benchmarking.
+    */
+  case object Mllib extends MultiplyStrategy
+
+  /** Collect-free shuffle multiply: flatMap -> partitionBy(mid) ->
+    * mapPartitions -> reduceByKey. Two shuffle stages, no driver action.
+    */
+  case object CollectFree extends MultiplyStrategy
+
+  /** SUMMA-style 2D grid multiply using MLlib's `GridPartitioner`: left blocks
+    * are replicated across their output row-band and right blocks across their
+    * output col-band, then cogrouped by grid partition so each output block is
+    * computed in exactly one partition. One shuffle stage, no driver action,
+    * no final reduceByKey. Default.
+    */
+  case object Grid extends MultiplyStrategy
+
+  /** Pick `Grid` when its per-partition working set is small enough that the
+    * block replication it does is cheaper than the two-shuffle `CollectFree`
+    * path; otherwise fall back to `CollectFree`. This keeps the SUMMA speedup
+    * for small/medium matrices (where job-launch overhead and shuffle volume
+    * dominate) while avoiding Grid's replication/memory cost for large,
+    * block-heavy matrices. Default strategy.
+    */
+  case object Auto extends MultiplyStrategy
+}
+
 final case class RecursiveInverseConfig(
   limit: Int = 4096,
   midSplits: Int = 1,
@@ -81,13 +120,12 @@ final case class RecursiveInverseConfig(
     */
   driverLeafInverse: Boolean = false,
 
-  /** When true, use Spark MLlib's `BlockMatrix.multiply` (which collects block
-    * layouts to the driver via `simulateMultiply`, i.e. 2 driver actions per
-    * multiply) inside `inverseInternal`. When false (default), use the
-    * collect-free `BlockMatrixOps.multiplyCollectFree` so the recursive inverse
-    * builds a fully lazy DAG. Kept as an A/B switch for benchmarking.
+  /** Block-multiply strategy used inside `inverseInternal`. Default `Grid`
+    * (one-shuffle, collect-free). `Mllib` is the original collect-based
+    * baseline; `CollectFree` is a two-shuffle collect-free variant. Kept as an
+    * A/B switch for benchmarking.
     */
-  useMllibMultiply: Boolean = false
+  multiplyStrategy: MultiplyStrategy = MultiplyStrategy.Auto
 )
 
 final case class IterativeInverseConfig(
