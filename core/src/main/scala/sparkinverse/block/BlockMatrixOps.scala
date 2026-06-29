@@ -512,22 +512,28 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
     persistAndTrack(h, config.useCheckpoints, shouldPersist(h, persistThreshold))
 
     val recurseThresholdInBlocks = math.max(1, config.limit / colsPerBlock)
+    // Local multiply selector: collect-free by default, MLlib multiply when
+    // `useMllibMultiply` is set (A/B benchmarking).
+    def mul(left: BlockMatrix, right: BlockMatrix): BlockMatrix =
+      if (config.useMllibMultiply) left.multiply(right, midSplits)
+      else multiplyCollectFree(left, right, midSplits)
+
     val eInv = invertPartition(e, m, recurseThresholdInBlocks, config, depth, "E_inv")
-    val geInv = withName(multiplyCollectFree(g, eInv, midSplits), "GE_inv")
-    val eInvF = withName(multiplyCollectFree(eInv, f, midSplits), "E_invF")
+    val geInv = withName(mul(g, eInv), "GE_inv")
+    val eInvF = withName(mul(eInv, f), "E_invF")
     persistAndTrack(geInv, config.useCheckpoints, shouldPersist(geInv, persistThreshold))
     persistAndTrack(eInvF, config.useCheckpoints, shouldPersist(eInvF, persistThreshold))
 
-    val schur = withName(h.subtract(multiplyCollectFree(g, eInvF, midSplits)), "S")
+    val schur = withName(h.subtract(mul(g, eInvF)), "S")
     persistAndTrack(schur, config.useCheckpoints, shouldPersist(schur, persistThreshold))
 
     val sInv = invertPartition(schur, m, recurseThresholdInBlocks, config, depth, "S_inv")
-    val sInvGeInv = withName(multiplyCollectFree(sInv, geInv, midSplits), "S_invGE_inv")
-    val eInvFSInv = withName(multiplyCollectFree(eInvF, sInv, midSplits), "E_invFS_inv")
+    val sInvGeInv = withName(mul(sInv, geInv), "S_invGE_inv")
+    val eInvFSInv = withName(mul(eInvF, sInv), "E_invFS_inv")
     persistAndTrack(sInvGeInv, config.useCheckpoints, shouldPersist(sInvGeInv, persistThreshold))
     persistAndTrack(eInvFSInv, config.useCheckpoints, shouldPersist(eInvFSInv, persistThreshold))
 
-    val topLeft = eInv.add(multiplyCollectFree(eInvFSInv, geInv, midSplits))
+    val topLeft = eInv.add(mul(eInvFSInv, geInv))
     val sc = topLeft.blocks.sparkContext
     val unionedBlocks = sc.union(
       topLeft.blocks,

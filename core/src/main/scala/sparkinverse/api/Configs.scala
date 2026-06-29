@@ -79,7 +79,15 @@ final case class RecursiveInverseConfig(
     *
     * Kept primarily as an A/B switch for benchmarking and regression checks.
     */
-  driverLeafInverse: Boolean = false
+  driverLeafInverse: Boolean = false,
+
+  /** When true, use Spark MLlib's `BlockMatrix.multiply` (which collects block
+    * layouts to the driver via `simulateMultiply`, i.e. 2 driver actions per
+    * multiply) inside `inverseInternal`. When false (default), use the
+    * collect-free `BlockMatrixOps.multiplyCollectFree` so the recursive inverse
+    * builds a fully lazy DAG. Kept as an A/B switch for benchmarking.
+    */
+  useMllibMultiply: Boolean = false
 )
 
 final case class IterativeInverseConfig(
