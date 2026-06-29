@@ -513,21 +513,21 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
 
     val recurseThresholdInBlocks = math.max(1, config.limit / colsPerBlock)
     val eInv = invertPartition(e, m, recurseThresholdInBlocks, config, depth, "E_inv")
-    val geInv = withName(g.multiply(eInv, midSplits), "GE_inv")
-    val eInvF = withName(eInv.multiply(f, midSplits), "E_invF")
+    val geInv = withName(multiplyCollectFree(g, eInv, midSplits), "GE_inv")
+    val eInvF = withName(multiplyCollectFree(eInv, f, midSplits), "E_invF")
     persistAndTrack(geInv, config.useCheckpoints, shouldPersist(geInv, persistThreshold))
     persistAndTrack(eInvF, config.useCheckpoints, shouldPersist(eInvF, persistThreshold))
 
-    val schur = withName(h.subtract(g.multiply(eInvF, midSplits)), "S")
+    val schur = withName(h.subtract(multiplyCollectFree(g, eInvF, midSplits)), "S")
     persistAndTrack(schur, config.useCheckpoints, shouldPersist(schur, persistThreshold))
 
     val sInv = invertPartition(schur, m, recurseThresholdInBlocks, config, depth, "S_inv")
-    val sInvGeInv = withName(sInv.multiply(geInv, midSplits), "S_invGE_inv")
-    val eInvFSInv = withName(eInvF.multiply(sInv, midSplits), "E_invFS_inv")
+    val sInvGeInv = withName(multiplyCollectFree(sInv, geInv, midSplits), "S_invGE_inv")
+    val eInvFSInv = withName(multiplyCollectFree(eInvF, sInv, midSplits), "E_invFS_inv")
     persistAndTrack(sInvGeInv, config.useCheckpoints, shouldPersist(sInvGeInv, persistThreshold))
     persistAndTrack(eInvFSInv, config.useCheckpoints, shouldPersist(eInvFSInv, persistThreshold))
 
-    val topLeft = eInv.add(eInvFSInv.multiply(geInv, midSplits))
+    val topLeft = eInv.add(multiplyCollectFree(eInvFSInv, geInv, midSplits))
     val sc = topLeft.blocks.sparkContext
     val unionedBlocks = sc.union(
       topLeft.blocks,
@@ -676,6 +676,72 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
     val newBlocks = partialProducts.reduceByKey(outputPartitioner,
       (left, right) => BlockMatrixOps.addBlocks(left, right))
     new BlockMatrix(newBlocks, source.rowsPerBlock, source.colsPerBlock, source.numRows(), source.numCols())
+  }
+
+  /** General (non-square) block matrix multiply that stays entirely inside the
+    * RDD DAG: NO driver action is triggered. This is the same shuffle pattern
+    * as `squareMultiply` (flatMap -> partitionBy -> mapPartitions -> reduceByKey)
+    * but takes two distinct operands, so it can replace
+    * `org.apache.spark.mllib.linalg.distributed.BlockMatrix.multiply`, whose
+    * `simulateMultiply` collects block layouts to the driver (2 collects per
+    * multiply => one Spark job per operand). Computing the partition counts
+    * analytically from the known block-grid dimensions avoids those collects.
+    *
+    * Requires `left.colsPerBlock == right.rowsPerBlock` (inner block dimension).
+    */
+  private def multiplyCollectFree(left: BlockMatrix, right: BlockMatrix, midSplits: Int): BlockMatrix = {
+    require(left.colsPerBlock == right.rowsPerBlock,
+      s"Inner block dimension mismatch: left.colsPerBlock=${left.colsPerBlock} vs right.rowsPerBlock=${right.rowsPerBlock}")
+    require(left.numCols() == right.numRows(),
+      s"Inner matrix dimension mismatch: left.numCols=${left.numCols()} vs right.numRows=${right.numRows()}")
+    require(midSplits >= 1, s"midSplits must be >= 1, got $midSplits")
+
+    val lRowBlocks = ((left.numRows() + left.rowsPerBlock - 1) / left.rowsPerBlock).toInt
+    val lColBlocks = ((left.numCols() + left.colsPerBlock - 1) / left.colsPerBlock).toInt
+    val rColBlocks = ((right.numCols() + right.colsPerBlock - 1) / right.colsPerBlock).toInt
+
+    val basePartitions = math.max(left.blocks.getNumPartitions, right.blocks.getNumPartitions)
+    val midPartitions = math.max(basePartitions, math.min(lColBlocks * midSplits, basePartitions * midSplits))
+    val outputPartitions = math.max(basePartitions, math.min(lRowBlocks * rColBlocks, basePartitions * midSplits))
+    val midPartitioner = new HashPartitioner(midPartitions)
+    val outputPartitioner = new HashPartitioner(outputPartitions)
+
+    // Tag each block with the mid index it contributes to (its shared inner
+    // block index). Left block (i, j) -> mid j; right block (j, k) -> mid j.
+    val leftTagged = left.blocks.flatMap { case ((i, j), blk) =>
+      Iterator((j, BlockMatrixOps.MidTaggedBlock(i, blk, isLeftRole = true)))
+    }
+    val rightTagged = right.blocks.flatMap { case ((j, k), blk) =>
+      Iterator((j, BlockMatrixOps.MidTaggedBlock(k, blk, isLeftRole = false)))
+    }
+
+    val partialProducts = leftTagged
+      .union(rightTagged)
+      .partitionBy(midPartitioner)
+      .mapPartitions { iter =>
+        val groupedByMid = mutable.HashMap.empty[Int, BlockMatrixOps.MidBlockBuffers]
+        iter.foreach { case (midIndex, taggedBlock) =>
+          val buffers = groupedByMid.getOrElseUpdate(
+            midIndex,
+            BlockMatrixOps.MidBlockBuffers(ArrayBuffer.empty[(Int, Matrix)], ArrayBuffer.empty[(Int, Matrix)])
+          )
+          if (taggedBlock.isLeftRole) {
+            buffers.left += ((taggedBlock.blockIndex, taggedBlock.block))
+          } else {
+            buffers.right += ((taggedBlock.blockIndex, taggedBlock.block))
+          }
+        }
+        groupedByMid.iterator.flatMap { case (_, buffers) =>
+          for {
+            (rowBlockIndex, leftBlock) <- buffers.left.iterator
+            (colBlockIndex, rightBlock) <- buffers.right.iterator
+          } yield ((rowBlockIndex, colBlockIndex), BlockMatrixOps.multiplyBlocks(leftBlock, rightBlock))
+        }
+      }
+
+    val newBlocks = partialProducts.reduceByKey(outputPartitioner,
+      (l, r) => BlockMatrixOps.addBlocks(l, r))
+    new BlockMatrix(newBlocks, left.rowsPerBlock, right.colsPerBlock, left.numRows(), right.numCols())
   }
 
   private[sparkinverse] def squareBlocks(midSplits: Int): BlockMatrix =
