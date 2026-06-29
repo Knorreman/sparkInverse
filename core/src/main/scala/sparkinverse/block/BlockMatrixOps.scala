@@ -240,10 +240,38 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
       }
 
       val inverseData = luDecomp.getSolver.getInverse.getData
-      val result = new DenseMatrix(n, n, inverseData.flatten)
+      val localInv = new DenseMatrix(n, n, inverseData.flatten)
 
-      // Reconstruct as BlockMatrix with same block sizing as input
-      new BlockMatrix(matrix.blocks.sparkContext.parallelize(Seq(((0, 0), result)), 1),
+      // Reconstruct as BlockMatrix with the SAME block sizing as the input,
+      // slicing the local inverse into (rowsPerBlock × colsPerBlock) blocks.
+      // Using a single block of size n×n when n > blockDim silently breaks
+      // downstream multiplications against matrices with the original block
+      // structure.
+      val numRowBlocks = ((n + rowsPerBlock - 1) / rowsPerBlock).toInt
+      val numColBlocks = ((n + colsPerBlock - 1) / colsPerBlock).toInt
+      val sliced: Seq[((Int, Int), org.apache.spark.mllib.linalg.Matrix)] =
+        (0 until numRowBlocks).flatMap { bi =>
+          val rStart = bi * rowsPerBlock
+          val rEnd = math.min(rStart + rowsPerBlock, n)
+          (0 until numColBlocks).map { bj =>
+            val cStart = bj * colsPerBlock
+            val cEnd = math.min(cStart + colsPerBlock, n)
+            val blockRows = rEnd - rStart
+            val blockCols = cEnd - cStart
+            val blockData = new Array[Double](blockRows * blockCols)
+            var jj = 0
+            while (jj < blockCols) {
+              var ii = 0
+              while (ii < blockRows) {
+                blockData(ii + jj * blockRows) = localInv.values((rStart + ii) + (cStart + jj) * n)
+                ii += 1
+              }
+              jj += 1
+            }
+            ((bi, bj), new DenseMatrix(blockRows, blockCols, blockData).asInstanceOf[org.apache.spark.mllib.linalg.Matrix])
+          }
+        }
+      new BlockMatrix(matrix.blocks.sparkContext.parallelize(sliced, math.max(1, numRowBlocks * numColBlocks)),
         rowsPerBlock, colsPerBlock, n.toLong, n.toLong)
 
     } catch {
