@@ -137,7 +137,11 @@ as first-class options; `Auto` only routes between `Grid` and `CollectFree`.
 `invertMany` inverts a batch of independent square matrices in a single Spark
 job (one shuffle + one `mapPartitions`), instead of one driver action per
 matrix. Every matrix must be square and share the same block sizing; their
-dimensions may differ. Results are returned in input order.
+dimensions may differ. Results are returned in input order. Leaves are inverted
+on a single executor task, so matrices larger than `MaxDriverFactoredSize`
+(8192 rows) are rejected; the results are lazy filters over one persisted
+batch RDD, which Spark's ContextCleaner unpersists once all result
+references are dropped.
 
 ```scala
 import sparkinverse.syntax.block._

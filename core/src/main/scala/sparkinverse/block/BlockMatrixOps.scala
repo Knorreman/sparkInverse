@@ -20,6 +20,12 @@ private[sparkinverse] object BlockMatrixOps {
     */
   val MaxDriverFactoredSize: Int = 8192
 
+  /** Upper bound on Grid-multiply mid-dimension splits (audit #15): each extra
+    * split multiplies Grid's band replication volume; beyond a small bound it
+    * only adds shuffle bytes without useful parallelism.
+    */
+  val MaxGridMidSplits: Int = 8
+
   final case class MidTaggedBlock(blockIndex: Int, block: Matrix, isLeftRole: Boolean)
   final case class MidBlockBuffers(left: ArrayBuffer[(Int, Matrix)], right: ArrayBuffer[(Int, Matrix)])
 
@@ -526,6 +532,14 @@ private[sparkinverse] object BlockMatrixOps {
     require(matrices.nonEmpty, "Cannot batch-invert an empty matrix list.")
     require(matrices.forall(m => m.numRows() == m.numCols()),
       "Every matrix passed to invertMany must be square.")
+    // Audit #11: every leaf is assembled and inverted on ONE executor task
+    // (~2*n*n doubles at peak with native LAPACK). Refuse oversized leaves
+    // instead of OOM-ing a task slot.
+    matrices.foreach { m =>
+      require(m.numRows() <= MaxDriverFactoredSize,
+        s"invertMany leaf too large: ${m.numRows()}x${m.numRows()} (max ${MaxDriverFactoredSize}). " +
+          "Invert it with inverse() (distributed recursion) instead.")
+    }
     val rpb = matrices.head.rowsPerBlock
     val cpb = matrices.head.colsPerBlock
 
@@ -533,6 +547,13 @@ private[sparkinverse] object BlockMatrixOps {
     // The batched RDD is one shuffle for the whole batch; persist it so building
     // one result BlockMatrix per input (each a filter of this RDD) does not
     // re-run that shuffle once per matrix. Matches `iterativeStorageLevel`.
+    //
+    // NOTE (audit #11, cleanup semantics): the results are LAZY filters over
+    // this one cached parent — Spark's ContextCleaner unpersists the batch
+    // once every reference to the returned BlockMatrices (their RDD lineage
+    // keeps the parent alive) has been dropped. Persisting the results
+    // yourself pins the parent until the context stops: unpersist your
+    // results when done.
     batched.persist(StorageLevel.MEMORY_AND_DISK_SER)
 
     matrices.zipWithIndex.map { case (m, id) =>
@@ -559,10 +580,6 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
   private def shouldPersist(mat: BlockMatrix, threshold: Int = 1000000): Boolean = {
     val estimatedElements = mat.numRows() * mat.numCols()
     estimatedElements > threshold
-  }
-
-  private def persistAndTrack(mat: BlockMatrix, useCheckpoints: Boolean): BlockMatrix = {
-    persistAndTrack(mat, useCheckpoints, shouldPersist(mat))
   }
 
   private def persistAndTrack(mat: BlockMatrix, useCheckpoints: Boolean, forcePersist: Boolean): BlockMatrix = {
@@ -681,7 +698,11 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
         else
           new BlockMatrixOps(partition).localInverseOnExecutor()
       }
-    persistAndTrack(withName(inv, name), config.useCheckpoints)
+    // Audit #12: honor config.minBlockSizeForPersistence (the old 2-arg
+    // overload hardcoded a 1e6-element threshold) so the tracked leaf is
+    // persisted under the caller's knob, and always track child outputs so
+    // inverseInternal's finally can release them.
+    persistAndTrack(withName(inv, name), config.useCheckpoints, shouldPersist(inv, config.minBlockSizeForPersistence))
   }
 
   def svdInverse(): BlockMatrix = {
@@ -872,10 +893,17 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
     val materializeSharedSplit = config.useCheckpoints || shouldPersist(matrix, persistThreshold)
     val BlockQuadrants(e, f, g, h) = splitQuadrants(m, splitSize, res, materializeSharedSplit)
 
-    persistAndTrack(e, config.useCheckpoints, shouldPersist(e, persistThreshold))
-    persistAndTrack(f, config.useCheckpoints, shouldPersist(f, persistThreshold))
-    persistAndTrack(g, config.useCheckpoints, shouldPersist(g, persistThreshold))
-    persistAndTrack(h, config.useCheckpoints, shouldPersist(h, persistThreshold))
+    var bmOut: BlockMatrix = null
+    try {
+    // Audit #12: when the shared split RDD is cached (materializeSharedSplit),
+    // E/F/G/H are lazy filters over that cache — persisting them too would
+    // double-cache every block. Persist them only on the narrow path, and
+    // honor config.minBlockSizeForPersistence instead of a hardcoded threshold.
+    val persistQuadrants = !materializeSharedSplit
+    persistAndTrack(e, config.useCheckpoints, persistQuadrants && shouldPersist(e, persistThreshold))
+    persistAndTrack(f, config.useCheckpoints, persistQuadrants && shouldPersist(f, persistThreshold))
+    persistAndTrack(g, config.useCheckpoints, persistQuadrants && shouldPersist(g, persistThreshold))
+    persistAndTrack(h, config.useCheckpoints, persistQuadrants && shouldPersist(h, persistThreshold))
 
     val recurseThresholdInBlocks = math.max(1, config.limit / colsPerBlock)
     // Local multiply selector. Default Auto picks Grid when its per-partition
@@ -918,6 +946,7 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
     val outputParts = config.targetOutputPartitions.getOrElse(defaultOutputParts)
     val allBlocks = MatrixInternals.maybeCoalesceNoShuffle(unionedBlocks, outputParts, config.unionCoalesceThreshold)
     val bm = new BlockMatrix(allBlocks, rowsPerBlock, colsPerBlock, matrix.numRows(), matrix.numCols())
+    bmOut = bm
 
     // Spark RDDs are lazy: the returned BlockMatrix still depends on the
     // tracked intermediates above until an action materializes its blocks.
@@ -934,10 +963,15 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
     if (shouldMaterializeOutput) {
       bm.blocks.count()
     }
-
-    cachedMatrices.foreach(cached => cached.blocks.unpersist(true))
-    cachedRDDs.foreach(_.unpersist(true))
-    bm
+    } finally {
+      // Audit #12: release tracked caches on the happy path (after the output
+      // is materialized) and on ANY exception — the old happy-path-only tail
+      // left full-matrix copies pinned in the BlockManager when a mid-recursion
+      // multiply or child invert threw.
+      cachedMatrices.foreach(cached => cached.blocks.unpersist(true))
+      cachedRDDs.foreach(_.unpersist(true))
+    }
+    bmOut
   }
 
   /** Compute ‖A‖₁, the maximum absolute column sum.
@@ -1132,13 +1166,32 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
     val lColBlocks = ((left.numCols() + left.colsPerBlock - 1) / left.colsPerBlock).toInt
     val rColBlocks = ((right.numCols() + right.colsPerBlock - 1) / right.colsPerBlock).toInt
     val basePartitions = math.max(left.blocks.getNumPartitions, right.blocks.getNumPartitions)
-    val numPartitions = math.max(1, basePartitions * math.max(1, midSplits))
+    val clampedMidSplits = math.max(1, math.min(midSplits, BlockMatrixOps.MaxGridMidSplits))
+    val numPartitions = math.max(1, basePartitions * clampedMidSplits)
     val gp = BlockMatrixOps.GridPartitioner2.apply(lRowBlocks, rColBlocks, numPartitions)
     val perPartBlocks = gp.rowsPerPart.toLong * lColBlocks + gp.colsPerPart.toLong * lColBlocks
     val blockBytes = left.rowsPerBlock.toLong * left.colsPerBlock * 8L
     val perPartBytes = perPartBlocks * blockBytes
     // ~128 MiB per partition working set.
-    perPartBytes <= 128L * 1024L * 1024L
+    if (perPartBytes > 128L * 1024L * 1024L) {
+      return false
+    }
+    // Audit #15: Grid replicates every left block across its output row-band
+    // and every right block across its output col-band, so its total shuffle
+    // volume grows with the grid and the partition count, while CollectFree
+    // moves the tagged operands once plus map-side-combined partials. Fall
+    // back to CollectFree when Grid would move more total bytes (typically
+    // large grids driven by a high midSplits).
+    val midPartitions =
+      math.max(basePartitions.toLong,
+        math.min(lColBlocks.toLong * clampedMidSplits, basePartitions.toLong * clampedMidSplits))
+    val gridShuffleBlocks =
+      lRowBlocks.toLong * lColBlocks * gp.colPartitions +
+        lColBlocks.toLong * rColBlocks * gp.rowPartitions
+    val collectFreeShuffleBlocks =
+      2L * (lRowBlocks.toLong * lColBlocks + lColBlocks.toLong * rColBlocks) +
+        midPartitions * lRowBlocks.toLong * rColBlocks
+    gridShuffleBlocks <= collectFreeShuffleBlocks
   }
 
   /** SUMMA-style 2D grid multiply (Grid strategy), one shuffle stage, no driver
@@ -1167,7 +1220,9 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
     val rColBlocks = ((right.numCols() + right.colsPerBlock - 1) / right.colsPerBlock).toInt
 
     val basePartitions = math.max(left.blocks.getNumPartitions, right.blocks.getNumPartitions)
-    val numPartitions = math.max(1, basePartitions * math.max(1, midSplits))
+    // Audit #15: bound Grid's replication — band-partition counts grow with
+    // midSplits, and beyond a small bound they only add shuffle volume.
+    val numPartitions = math.max(1, basePartitions * math.max(1, math.min(midSplits, BlockMatrixOps.MaxGridMidSplits)))
     val gridPart = BlockMatrixOps.GridPartitioner2.apply(lRowBlocks, rColBlocks, numPartitions)
 
     // For each output row i, the distinct partitions in its row-band; for each
