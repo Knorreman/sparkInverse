@@ -147,6 +147,18 @@ final case class IterativeInverseConfig(
     */
   convergenceCheckInterval: Int = 1,
 
+  /** Stop the iteration early when the convergence metric fails to improve for
+    * this many consecutive checks. "Improve" means ANY strict decrease — even
+    * a 1-ulp one — so a run on an ill-conditioned plateau that keeps strictly
+    * decreasing (however slowly) is never stopped; the rule only fires once
+    * the metric has truly stopped decreasing, i.e. at the floating-point noise
+    * floor (~u·κ) or under divergence (bad initial α), where every remaining
+    * iteration only burns distributed multiplies without ever reaching
+    * `tolerance`. A run that reaches `tolerance` is never affected. Set to 0
+    * to disable and always iterate up to `maxIter`.
+    */
+  stallPatience: Int = 3,
+
   /** When true, reduce the hyperpower order as the residual shrinks.
     * Start at the configured order when far from convergence, then drop to
     * order 2 (Newton-Schulz) once ‖R‖_F / √n falls below `adaptiveOrderFallback`.

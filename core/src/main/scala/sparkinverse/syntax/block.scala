@@ -23,4 +23,10 @@ object block {
     def scalarMultiply(scalar: Double): BlockMatrix = ops.scalarMultiply(scalar)
     def negate(): BlockMatrix = ops.negate()
   }
+
+  /** Invert many independent square BlockMatrices in a single Spark job.
+    * Every matrix must be square and share the same block sizing.
+    */
+  def invertMany(matrices: Seq[BlockMatrix]): Seq[BlockMatrix] =
+    BlockMatrixOps.invertMany(matrices)
 }

@@ -12,7 +12,14 @@ import scala.collection.mutable
 import scala.collection.mutable.{ArrayBuffer, ListBuffer}
 import org.slf4j.LoggerFactory
 
-private[block] object BlockMatrixOps {
+private[sparkinverse] object BlockMatrixOps {
+  /** Maximum n for APIs that factor or collect the whole n×n matrix locally on
+    * the driver (`luInverse`, `svdInverse`): every copy of the matrix is
+    * n² doubles, and both APIs hold several copies at once. Larger inputs
+    * must use `inverse()`, `iterativeInverse()` or `pseudoInverse()`.
+    */
+  val MaxDriverFactoredSize: Int = 8192
+
   final case class MidTaggedBlock(blockIndex: Int, block: Matrix, isLeftRole: Boolean)
   final case class MidBlockBuffers(left: ArrayBuffer[(Int, Matrix)], right: ArrayBuffer[(Int, Matrix)])
 
@@ -25,24 +32,247 @@ private[block] object BlockMatrixOps {
   def addBlocks(left: Matrix, right: Matrix): Matrix = {
     require(left.numRows == right.numRows && left.numCols == right.numCols,
       s"Cannot add blocks of different shapes: ${left.numRows}x${left.numCols} vs ${right.numRows}x${right.numCols}")
-    val summed = left.toArray
-    val rightValues = right.toArray
-    var idx = 0
-    while (idx < summed.length) {
-      summed(idx) += rightValues(idx)
-      idx += 1
+    (left, right) match {
+      case (ld: DenseMatrix, rd: DenseMatrix) if !ld.isTransposed && !rd.isTransposed =>
+        // Fast path: work directly on the backing column-major arrays.
+        // Matrix.toArray clones every block through the unspecialized
+        // foreachActive, boxing Int/Double per element on Scala 2.13.
+        val summed = java.util.Arrays.copyOf(ld.values, ld.values.length)
+        val rv = rd.values
+        var idx = 0
+        while (idx < summed.length) {
+          summed(idx) += rv(idx)
+          idx += 1
+        }
+        new DenseMatrix(left.numRows, left.numCols, summed).asInstanceOf[Matrix]
+      case _ =>
+        val summed = left.toArray
+        val rightValues = right.toArray
+        var idx = 0
+        while (idx < summed.length) {
+          summed(idx) += rightValues(idx)
+          idx += 1
+        }
+        new DenseMatrix(left.numRows, left.numCols, summed).asInstanceOf[Matrix]
     }
-    new DenseMatrix(left.numRows, left.numCols, summed).asInstanceOf[Matrix]
+  }
+
+  /** True iff both RDDs have a partitioner and those partitioners place every
+    * key identically. HashPartitioner keys by `key.hashCode % numPartitions`,
+    * so two HashPartitioners with the same count co-partition even when they
+    * are distinct instances (equals is not overridden on some Spark versions).
+    */
+  private[sparkinverse] def coPartitioned(
+      left: RDD[((Int, Int), Matrix)],
+      right: RDD[((Int, Int), Matrix)]): Boolean = {
+    (left.partitioner, right.partitioner) match {
+      case (Some(lp), Some(rp)) =>
+        lp == rp ||
+          (lp.isInstanceOf[HashPartitioner] &&
+            rp.isInstanceOf[HashPartitioner] &&
+            lp.numPartitions == rp.numPartitions)
+      case _ => false
+    }
+  }
+
+  /** Shuffle-free element-wise combine of two co-partitioned block RDDs.
+    * A missing block is treated as zero and reported as `None` to `combine`.
+    */
+  private[sparkinverse] def narrowCombineBlocks(
+      left: RDD[((Int, Int), Matrix)],
+      right: RDD[((Int, Int), Matrix)],
+      combine: (Option[Matrix], Option[Matrix]) => Matrix): RDD[((Int, Int), Matrix)] = {
+    require(coPartitioned(left, right), "narrow combine requires co-partitioned inputs")
+    left.zipPartitions(right, preservesPartitioning = true) { (li, ri) =>
+      val pending = new scala.collection.mutable.HashMap[(Int, Int), Matrix]()
+      ri.foreach { case (k, m) => pending.put(k, m) }
+      li.flatMap { case (k, l) =>
+        val r = pending.remove(k)
+        Iterator.single((k, combine(Some(l), r)))
+      } ++ pending.iterator.map { case (k, r) => (k, combine(None, Some(r))) }
+    }
+  }
+
+  /** One-pass shuffle-free `correction = 2I - AX` together with the per-block
+    * partial sums of `||I - AX||_F^2`. Missing blocks are treated as zero.
+    */
+  private[sparkinverse] def narrowFusedCorrection(
+      eyeA: BlockMatrix, ax: BlockMatrix): RDD[((Int, Int), (Matrix, Double))] = {
+    require(coPartitioned(eyeA.blocks, ax.blocks))
+    eyeA.blocks.zipPartitions(ax.blocks, preservesPartitioning = true) { (li, ri) =>
+      val pending = new scala.collection.mutable.HashMap[(Int, Int), Matrix]()
+      ri.foreach { case (k, m) => pending.put(k, m) }
+      li.flatMap { case (k, e) =>
+        val r = pending.remove(k)
+        val fused = r match {
+          case Some(a) => fusedEyeAx(e, a)
+          case None    => (MatrixInternals.scaleDenseCopy(e, 2.0), sumSq(e))
+        }
+        Iterator.single((k, fused))
+      } ++ pending.iterator.map { case (k, a) =>
+        (k, (MatrixInternals.scaleDenseCopy(a, -1.0), sumSq(a)))
+      }
+    }
+  }
+
+  /** Fused residual + correction for a matching (eye, AX) block pair.
+    * Residual `r = e - a`; correction is `e + r` (NOT `2e - a`) so rounding
+    * matches the old `eye.add(residual)` path.
+    */
+  private def fusedEyeAx(e: Matrix, a: Matrix): (Matrix, Double) = {
+    def fuse(eV: Array[Double], aV: Array[Double]): (Matrix, Double) = {
+      require(eV.length == aV.length,
+        s"fusedEyeAx value-array length mismatch: ${eV.length} vs ${aV.length}")
+      val c = new Array[Double](eV.length)
+      var rSq = 0.0
+      var i = 0
+      while (i < eV.length) {
+        val r = eV(i) - aV(i)
+        c(i) = eV(i) + r
+        rSq += r * r
+        i += 1
+      }
+      (new DenseMatrix(e.numRows, e.numCols, c).asInstanceOf[Matrix], rSq)
+    }
+    (e, a) match {
+      case (ed: DenseMatrix, ad: DenseMatrix) if !ed.isTransposed && !ad.isTransposed =>
+        fuse(ed.values, ad.values)
+      case _ =>
+        fuse(e.toArray, a.toArray)
+    }
+  }
+
+  /** Sum of squares of a block. Uses the dense non-transposed backing array
+    * (read-only) when possible; falls back to `toArray` otherwise.
+    */
+  private[sparkinverse] def sumSq(m: Matrix): Double = {
+    val v = MatrixInternals.blockValues(m)
+    var s = 0.0
+    var i = 0
+    while (i < v.length) {
+      val x = v(i)
+      s += x * x
+      i += 1
+    }
+    s
+  }
+
+  /** Element-wise `out(i) = ls*l(i) + rs*r(i)`. Dense non-transposed fast path
+    * over the raw values arrays; `toArray` fallback mutates the fresh copies.
+    */
+  private[sparkinverse] def combineScaled(l: Matrix, r: Matrix, ls: Double, rs: Double): Matrix = {
+    (l, r) match {
+      case (ld: DenseMatrix, rd: DenseMatrix) if !ld.isTransposed && !rd.isTransposed =>
+        val lv = ld.values
+        val rv = rd.values
+        val n = lv.length
+        require(n == rv.length,
+          s"combineScaled value-array length mismatch: $n vs ${rv.length}")
+        val out = new Array[Double](n)
+        var i = 0
+        while (i < n) {
+          out(i) = ls * lv(i) + rs * rv(i)
+          i += 1
+        }
+        new DenseMatrix(l.numRows, l.numCols, out).asInstanceOf[Matrix]
+      case _ =>
+        val lv = l.toArray
+        val rv = r.toArray
+        val n = lv.length
+        require(n == rv.length,
+          s"combineScaled value-array length mismatch: $n vs ${rv.length}")
+        var i = 0
+        while (i < n) {
+          lv(i) = ls * lv(i) + rs * rv(i)
+          i += 1
+        }
+        new DenseMatrix(l.numRows, l.numCols, lv).asInstanceOf[Matrix]
+    }
   }
 
   // ── Executor-side dense inversion helpers ──────────────────────────────────
   // These operate on plain column-major flat arrays so they can run inside a
   // single Spark task (mapPartitions) on one executor, with no driver collect.
 
+  /** Native LAPACK instance for leaf inversion (`dgetrf`/`dgetri`), resolved
+    * once per JVM. `dev.ludovic.netlib` is a transitive spark-mllib dependency:
+    * `getInstance` returns a JNI/native implementation when the platform
+    * library loads and a pure-Java (f2j) implementation otherwise. If
+    * resolution fails entirely, `invertDenseLu` falls back to the historical
+    * Commons-Math path.
+    */
+  private lazy val nativeLapack: Option[dev.ludovic.netlib.lapack.LAPACK] =
+    try Some(dev.ludovic.netlib.lapack.LAPACK.getInstance())
+    catch { case _: Throwable => None }
+
+  private def singularLeafError(n: Int): IllegalArgumentException = new IllegalArgumentException(
+    s"Matrix is singular or near-singular (LU pivot threshold 1e-12). Matrix size: ${n}x${n}. " +
+      s"Consider using SVD inverse or pseudo-inverse.")
+
   /** LU inversion of a column-major n×n matrix. Throws IllegalArgumentException
     * on singular / near-singular input (mirrors `BlockMatrixOps.luInverse`).
+    *
+    * Fast path (audit finding #5): factor and invert IN PLACE with native
+    * LAPACK (`dgetrf` + `dgetri`) on a single working copy of the input — no
+    * `Array[Array[Double]]` conversion, no solver-internal copies, no
+    * scatter/gather passes. The historical Commons-Math path held ~5 live
+    * n×n copies per leaf and ran an unblocked pure-Java LU; it is kept as the
+    * fallback when no LAPACK implementation resolves.
     */
   private[block] def invertDenseLu(colMajor: Array[Double], n: Int): Array[Double] = {
+    require(n >= 1, s"invertDenseLu: n must be >= 1, got $n")
+    require(colMajor.length >= n * n,
+      s"invertDenseLu: array of length ${colMajor.length} too small for ${n}x${n}")
+
+    nativeLapack match {
+      case Some(lapack) =>
+        // dgetrf/dgetri overwrite A with the LU factors / the inverse, so
+        // work on a copy: exactly one n² buffer instead of the old ~5.
+        val a = java.util.Arrays.copyOf(colMajor, n * n)
+        val ipiv = new Array[Int](n)
+        val info = new org.netlib.util.intW(0)
+        lapack.dgetrf(n, n, a, n, ipiv, info)
+        if (info.`val` > 0) {
+          // info > 0: U(info,info) is exactly zero.
+          throw singularLeafError(n)
+        }
+        if (info.`val` != 0) {
+          throw new IllegalArgumentException(
+            s"LAPACK dgetrf failed with info=${info.`val`}. Matrix size: ${n}x${n}.")
+        }
+        // Near-singular guard on the factored U diagonal; the absolute 1e-12
+        // threshold mirrors the historical Commons-Math behaviour so
+        // invertDense still falls back to the SVD pseudo-inverse.
+        var i = 0
+        var minPivot = Double.MaxValue
+        while (i < n) {
+          val p = math.abs(a(i + i * n))
+          if (p < minPivot) minPivot = p
+          i += 1
+        }
+        if (minPivot <= 1e-12) throw singularLeafError(n)
+
+        // Workspace query, then invert from the factors in place.
+        val workQuery = new Array[Double](1)
+        lapack.dgetri(n, a, n, ipiv, workQuery, -1, info)
+        val lwork = math.max(n, math.min(workQuery(0).toInt, 8 * n))
+        val work = new Array[Double](lwork)
+        lapack.dgetri(n, a, n, ipiv, work, lwork, info)
+        if (info.`val` != 0) {
+          throw new IllegalArgumentException(
+            s"LAPACK dgetri failed with info=${info.`val`}. Matrix size: ${n}x${n}.")
+        }
+        a
+
+      case None =>
+        invertDenseLuCommons(colMajor, n)
+    }
+  }
+
+  /** Historical Commons-Math LU inversion (row/col conversions + solver
+    * copies). Kept as the fallback when native LAPACK cannot be resolved.
+    */
+  private[block] def invertDenseLuCommons(colMajor: Array[Double], n: Int): Array[Double] = {
     import org.apache.commons.math3.linear.{Array2DRowRealMatrix, LUDecomposition}
     val rows = Array.tabulate(n) { i =>
       Array.tabulate(n)(j => colMajor(i + j * n))
@@ -50,9 +280,7 @@ private[block] object BlockMatrixOps {
     val realMatrix = new Array2DRowRealMatrix(rows, false)
     val lu = new LUDecomposition(realMatrix, 1e-12)
     if (!lu.getSolver.isNonSingular) {
-      throw new IllegalArgumentException(
-        s"Matrix is singular or near-singular (LU pivot threshold 1e-12). Matrix size: ${n}x${n}. " +
-          s"Consider using SVD inverse or pseudo-inverse.")
+      throw singularLeafError(n)
     }
     val invRows = lu.getSolver.getInverse.getData
     val out = new Array[Double](n * n)
@@ -103,6 +331,45 @@ private[block] object BlockMatrixOps {
   private[block] def invertDense(colMajor: Array[Double], n: Int): Array[Double] =
     try invertDenseLu(colMajor, n)
     catch { case _: IllegalArgumentException => invertDenseSvd(colMajor, n) }
+
+  /** Scatter blocks into a full column-major n×n array. Dense non-transposed
+    * blocks copy per column with contiguous `System.arraycopy` instead of
+    * cloning the block through the boxed `Matrix.toArray` (audit #5); sparse
+    * or transposed blocks fall back to the elementwise copy.
+    */
+  private[sparkinverse] def scatterBlocksToColumnMajor(
+      blocks: Iterator[((Int, Int), Matrix)],
+      full: Array[Double],
+      n: Int,
+      rowsPerBlock: Int,
+      colsPerBlock: Int): Unit = {
+    blocks.foreach { case ((bi, bj), m) =>
+      val rStart = bi * rowsPerBlock
+      val cStart = bj * colsPerBlock
+      val mRows = m.numRows
+      val mCols = m.numCols
+      m match {
+        case d: DenseMatrix if !d.isTransposed =>
+          val vals = d.values
+          var c = 0
+          while (c < mCols) {
+            System.arraycopy(vals, c * mRows, full, (cStart + c) * n + rStart, mRows)
+            c += 1
+          }
+        case other =>
+          val arr = other.toArray
+          var c = 0
+          while (c < mCols) {
+            var r = 0
+            while (r < mRows) {
+              full((rStart + r) + (cStart + c) * n) = arr(r + c * mRows)
+              r += 1
+            }
+            c += 1
+          }
+      }
+    }
+  }
 
   /** Slice a column-major n×n inverse array back into (rowsPerBlock ×
     * colsPerBlock) blocks, preserving the input block structure (including
@@ -177,6 +444,78 @@ private[block] object BlockMatrixOps {
     * (idxA=i, idxB=j); right (j, k) -> (idxA=k, idxB=j).
     */
   final case class GridTaggedBlock(isLeft: Boolean, idxA: Int, idxB: Int, block: Matrix)
+
+  /** Invert many small leaf BlockMatrices in a single executor-side job.
+    *
+    * Each leaf's blocks are tagged with a unique leaf id and shuffled once by
+    * that id. A single `mapPartitions` then assembles and inverts every leaf
+    * whose blocks landed in the partition (LU + SVD fallback, same semantics as
+    * `localInverseOnExecutor`). The returned RDD is keyed by `(leafId, rowBlock,
+    * colBlock)` and is still lazy: no driver action is triggered.
+    */
+  private[sparkinverse] def invertLeavesBatched(leaves: Seq[BlockMatrix]): RDD[((Int, Int, Int), Matrix)] = {
+    require(leaves.nonEmpty, "Cannot batch-invert an empty leaf list.")
+    val sc = leaves.head.blocks.sparkContext
+    val rowsPerBlock = leaves.head.rowsPerBlock
+    val colsPerBlock = leaves.head.colsPerBlock
+    require(leaves.forall(_.rowsPerBlock == rowsPerBlock),
+      s"All batched leaves must share rowsPerBlock=$rowsPerBlock")
+    require(leaves.forall(_.colsPerBlock == colsPerBlock),
+      s"All batched leaves must share colsPerBlock=$colsPerBlock")
+
+    val tagged = sc.union(leaves.zipWithIndex.map { case (leaf, id) =>
+      leaf.blocks.map { case ((i, j), block) => (id, ((i, j), block)) }
+    }).partitionBy(new HashPartitioner(leaves.size))
+
+    val rpb = rowsPerBlock
+    val cpb = colsPerBlock
+    tagged.mapPartitions { iter =>
+      val byLeaf = iter.toArray.groupBy(_._1)
+      byLeaf.iterator.flatMap { case (id, records) =>
+        var n = 0
+        records.foreach { case ((_, ((bi, bj), block))) =>
+          val rowsHere = bi * rpb + block.numRows
+          val colsHere = bj * cpb + block.numCols
+          if (rowsHere > n) n = rowsHere
+          if (colsHere > n) n = colsHere
+        }
+        val full = new Array[Double](n * n)
+        scatterBlocksToColumnMajor(records.iterator.map(_._2), full, n, rpb, cpb)
+        val inv = invertDense(full, n)
+        sliceColumnMajorToBlocks(inv, n, rpb, cpb).map { case ((i, j), block) => ((id, i, j), block) }.iterator
+      }
+    }
+  }
+  /** Invert many independent square BlockMatrices in a single Spark job.
+    *
+    * All matrices are tagged with a unique id, shuffled once by id, and inverted
+    * inside one `mapPartitions` pass (LU with an SVD pseudo-inverse fallback,
+    * same semantics as `localInverseOnExecutor`). Returns one inverse per
+    * input, in input order. Every matrix must be square and share the same
+    * block sizing (`rowsPerBlock`/`colsPerBlock`); their dimensions may differ.
+    *
+    * Compared with inverting each matrix separately (one job each), this is one
+    * shuffle + one `mapPartitions` for the whole batch.
+    */
+  private[sparkinverse] def invertMany(matrices: Seq[BlockMatrix]): Seq[BlockMatrix] = {
+    require(matrices.nonEmpty, "Cannot batch-invert an empty matrix list.")
+    require(matrices.forall(m => m.numRows() == m.numCols()),
+      "Every matrix passed to invertMany must be square.")
+    val rpb = matrices.head.rowsPerBlock
+    val cpb = matrices.head.colsPerBlock
+
+    val batched = invertLeavesBatched(matrices) // also validates shared block sizing
+    // The batched RDD is one shuffle for the whole batch; persist it so building
+    // one result BlockMatrix per input (each a filter of this RDD) does not
+    // re-run that shuffle once per matrix. Matches `iterativeStorageLevel`.
+    batched.persist(StorageLevel.MEMORY_AND_DISK_SER)
+
+    matrices.zipWithIndex.map { case (m, id) =>
+      val blocks = batched.filter { case ((lid, _, _), _) => lid == id }
+        .map { case ((_, i, j), b) => ((i, j), b) }
+      new BlockMatrix(blocks, rpb, cpb, m.numRows(), m.numCols())
+    }
+  }
 }
 
 final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
@@ -329,6 +668,15 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
     require(matrix.numRows() == matrix.numCols(), 
       s"Matrix must be square for SVD inversion. Found ${matrix.numRows()} rows and ${matrix.numCols()} columns.")
     
+    // Spark's computeSVD(k = n, computeU = true) materializes the full
+    // factorization locally (packed n(n+1)/2 Gram + driver LAPACK) for
+    // n <= 15000, and throws from DistARPACK's k < n requirement above that;
+    // fail fast with an actionable message instead of a driver OOM / ARPACK error.
+    require(n <= BlockMatrixOps.MaxDriverFactoredSize,
+      s"svdInverse factors the full ${n}x$n matrix locally on the driver; refusing n > " +
+        s"${BlockMatrixOps.MaxDriverFactoredSize}. Use inverse() (distributed recursion), " +
+        s"iterativeInverse(), or pseudoInverse() for larger matrices.")
+
     val svd = indexed.computeSVD(n, computeU = true, rCond = 0)
     
     // Check for singular matrix
@@ -364,10 +712,16 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
     * (caller should fallback to SVD or pseudo-inverse).
     */
   def luInverse(): BlockMatrix = {
-    import org.apache.commons.math3.linear.{LUDecomposition, Array2DRowRealMatrix, SingularMatrixException}
-
     val colsPerBlock = matrix.colsPerBlock
     val rowsPerBlock = matrix.rowsPerBlock
+
+    // Guard BEFORE toLocalMatrix(): this collects and factors the full matrix
+    // on the driver; it is a small-matrix / leaf A/B API.
+    require(matrix.numRows() <= BlockMatrixOps.MaxDriverFactoredSize,
+      s"luInverse collects and factors the full ${matrix.numRows()}x${matrix.numCols()} matrix on the driver; refusing n > " +
+        s"${BlockMatrixOps.MaxDriverFactoredSize}. Use inverse() (distributed recursion), " +
+        s"iterativeInverse(), or pseudoInverse() for larger matrices.")
+
     val local = matrix.toLocalMatrix()
     val n = local.numRows
 
@@ -376,60 +730,24 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
     require(n == local.numCols,
       s"Local matrix must be square for LU inversion. Found ${n} rows and ${local.numCols} columns.")
 
-    try {
-      // Use 1e-12 singularity threshold (appropriate for double precision)
-      val flatData = local.toArray.map(_.toDouble)
-      val rowData = Array.tabulate(n)(i => flatData.slice(i * n, (i + 1) * n))
-      val realMatrix = new Array2DRowRealMatrix(rowData, false)
-      val luDecomp = new LUDecomposition(realMatrix, 1e-12)
+    // Shared with the executor-side leaf inversion (audit #5): native LAPACK
+    // dgetrf/dgetri on the column-major array — one working copy instead of
+    // the old row[][] conversion + solver + scatter passes (~5 live n×n
+    // copies). Throws IllegalArgumentException on singular/near-singular
+    // input (pivot threshold 1e-12), same contract as before.
+    val invArray = BlockMatrixOps.invertDenseLu(local.toArray, n)
 
-      if (!luDecomp.getSolver.isNonSingular) {
-        throw new IllegalArgumentException(
-          s"Matrix is singular or near-singular (LU pivot threshold 1e-12). " +
-          s"Matrix size: ${n}x${n}. Consider using SVD inverse or pseudo-inverse.")
-      }
-
-      val inverseData = luDecomp.getSolver.getInverse.getData
-      val localInv = new DenseMatrix(n, n, inverseData.flatten)
-
-      // Reconstruct as BlockMatrix with the SAME block sizing as the input,
-      // slicing the local inverse into (rowsPerBlock × colsPerBlock) blocks.
-      // Using a single block of size n×n when n > blockDim silently breaks
-      // downstream multiplications against matrices with the original block
-      // structure.
-      val numRowBlocks = ((n + rowsPerBlock - 1) / rowsPerBlock).toInt
-      val numColBlocks = ((n + colsPerBlock - 1) / colsPerBlock).toInt
-      val sliced: Seq[((Int, Int), org.apache.spark.mllib.linalg.Matrix)] =
-        (0 until numRowBlocks).flatMap { bi =>
-          val rStart = bi * rowsPerBlock
-          val rEnd = math.min(rStart + rowsPerBlock, n)
-          (0 until numColBlocks).map { bj =>
-            val cStart = bj * colsPerBlock
-            val cEnd = math.min(cStart + colsPerBlock, n)
-            val blockRows = rEnd - rStart
-            val blockCols = cEnd - cStart
-            val blockData = new Array[Double](blockRows * blockCols)
-            var jj = 0
-            while (jj < blockCols) {
-              var ii = 0
-              while (ii < blockRows) {
-                blockData(ii + jj * blockRows) = localInv.values((rStart + ii) + (cStart + jj) * n)
-                ii += 1
-              }
-              jj += 1
-            }
-            ((bi, bj), new DenseMatrix(blockRows, blockCols, blockData).asInstanceOf[org.apache.spark.mllib.linalg.Matrix])
-          }
-        }
-      new BlockMatrix(matrix.blocks.sparkContext.parallelize(sliced, math.max(1, numRowBlocks * numColBlocks)),
-        rowsPerBlock, colsPerBlock, n.toLong, n.toLong)
-
-    } catch {
-      case e: SingularMatrixException =>
-        throw new IllegalArgumentException(
-          s"Matrix is singular (LU decomposition failed). " +
-          s"Matrix size: ${n}x${n}. Consider using SVD inverse or pseudo-inverse.", e)
-    }
+    // Reconstruct as BlockMatrix with the SAME block sizing as the input,
+    // slicing the local inverse into (rowsPerBlock × colsPerBlock) blocks.
+    // Using a single block of size n×n when n > blockDim silently breaks
+    // downstream multiplications against matrices with the original block
+    // structure.
+    val numRowBlocks = ((n + rowsPerBlock - 1) / rowsPerBlock).toInt
+    val numColBlocks = ((n + colsPerBlock - 1) / colsPerBlock).toInt
+    val sliced: Seq[((Int, Int), org.apache.spark.mllib.linalg.Matrix)] =
+      BlockMatrixOps.sliceColumnMajorToBlocks(invArray, n, rowsPerBlock, colsPerBlock)
+    new BlockMatrix(matrix.blocks.sparkContext.parallelize(sliced, math.max(1, numRowBlocks * numColBlocks)),
+      rowsPerBlock, colsPerBlock, n.toLong, n.toLong)
   }
 
   def localInverse(): BlockMatrix = {
@@ -447,7 +765,7 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
   /** Invert this (small, square) BlockMatrix entirely on a single executor,
     * inside the RDD DAG, WITHOUT triggering a driver action.
     *
-    * All blocks are brought to one partition (repartition(1) when the blocks
+     * All blocks are brought to one partition (coalesce(1) when the blocks
     * are spread across more than one partition), then a single `mapPartitions`
     * task assembles the full n×n matrix, inverts it locally (LU with an SVD
     * pseudo-inverse fallback), and re-emits the result as blocks with the SAME
@@ -458,7 +776,7 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
     * whole recursion builds a single DAG and materializes via at most one final
     * action, instead of one driver action per leaf.
     */
-  private[block] def localInverseOnExecutor(): BlockMatrix = {
+  private[sparkinverse] def localInverseOnExecutor(): BlockMatrix = {
     val rowsPerBlock = matrix.rowsPerBlock
     val colsPerBlock = matrix.colsPerBlock
     val nRows = matrix.numRows()
@@ -471,12 +789,11 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
 
     val blocks = matrix.blocks
     // Bring all blocks to a single partition so one executor can invert the
-    // whole matrix. repartition(1) is a shuffle *transformation* (not an
-    // action), so no driver collect occurs. Skip the shuffle when the blocks
-    // are already in a single partition.
+    // whole matrix. coalesce(1) is a narrow transformation (not an action),
+    // so no driver collect occurs. Skip when already one partition.
     val singlePartition =
       if (blocks.getNumPartitions <= 1) blocks
-      else blocks.repartition(1)
+      else blocks.coalesce(1)
 
     val nCapture = n
     val rpbCapture = rowsPerBlock
@@ -484,25 +801,7 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
     val invertedBlocks = singlePartition.mapPartitions { iter =>
       val collected = iter.toArray
       val full = new Array[Double](nCapture * nCapture)
-      var idx = 0
-      while (idx < collected.length) {
-        val ((bi, bj), m) = collected(idx)
-        val rStart = bi * rpbCapture
-        val cStart = bj * cpbCapture
-        val arr = m.toArray
-        val mRows = m.numRows
-        val mCols = m.numCols
-        var c = 0
-        while (c < mCols) {
-          var r = 0
-          while (r < mRows) {
-            full((rStart + r) + (cStart + c) * nCapture) = arr(r + c * mRows)
-            r += 1
-          }
-          c += 1
-        }
-        idx += 1
-      }
+      BlockMatrixOps.scatterBlocksToColumnMajor(collected.iterator, full, nCapture, rpbCapture, cpbCapture)
       val inv = BlockMatrixOps.invertDense(full, nCapture)
       BlockMatrixOps.sliceColumnMajorToBlocks(inv, nCapture, rpbCapture, cpbCapture).iterator
     }
@@ -622,7 +921,7 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
   def normOne(): Double = {
     val cpb = matrix.colsPerBlock
     matrix.blocks.flatMap { case ((_, j), mat) =>
-      val arr = mat.toArray
+      val arr = MatrixInternals.blockValues(mat)
       val nRows = mat.numRows
       val nCols = mat.numCols
       val results = new Array[(Int, Double)](nCols)
@@ -647,7 +946,7 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
   def normInf(): Double = {
     val rpb = matrix.rowsPerBlock
     matrix.blocks.flatMap { case ((i, _), mat) =>
-      val arr = mat.toArray
+      val arr = MatrixInternals.blockValues(mat)
       val nRows = mat.numRows
       val nCols = mat.numCols
       val results = new Array[(Int, Double)](nRows)
@@ -668,7 +967,7 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
 
   def frobeniusNormSquared(): Double = {
     matrix.blocks.map { case (_, mat) =>
-      val arr = mat.toArray
+      val arr = MatrixInternals.blockValues(mat)
       var i = 0
       var sum = 0.0
       while (i < arr.length) {
@@ -925,7 +1224,7 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
           squareMultiply(powers(exponent / 2), midSplits)
         } else {
           val split = Integer.highestOneBit(exponent - 1)
-          powers(split).multiply(powers(exponent - split), midSplits)
+          multiplyCollectFreeShuffle(powers(split), powers(exponent - split), midSplits)
         }
       nextPower.blocks.persist(storageLevel)
       powers(exponent) = nextPower
@@ -1033,7 +1332,8 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
 
     var sigmaSqEstimate = 1.0
     var iter = 0
-    while (iter < iterations) {
+    try {
+      while (iter < iterations) {
       val av = matrix.multiply(v, midSplits)
       av.blocks.persist(StorageLevel.MEMORY_AND_DISK_SER)
 
@@ -1046,6 +1346,10 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
 
       sigmaSqEstimate = if (vDotV > 0.0) vDotAtav / vDotV else 1.0
       if (sigmaSqEstimate <= 0.0 || atavFrobSq <= 0.0) {
+        // Release this step's caches before throwing so a failed run does not
+        // leak the persisted intermediates in the BlockManager.
+        av.blocks.unpersist(true)
+        atav.blocks.unpersist(true)
         throw new IllegalArgumentException(
           s"PowerIteration failed to estimate a positive σ₁² (estimate=$sigmaSqEstimate, ||AᵀAv||²=$atavFrobSq)")
       }
@@ -1053,18 +1357,23 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
       val vNew = new BlockMatrixOps(atav).scalarMultiply(1.0 / math.sqrt(atavFrobSq))
       vNew.blocks.setName(s"powerIteration_v_$iter")
 
-      v.blocks.unpersist(true)
-      av.blocks.unpersist(true)
-      atav.blocks.unpersist(true)
-
+      // persist() is lazy: materialize vNew BEFORE releasing v/av/atav,
+      // otherwise the count below rebuilds both distributed multiplies through
+      // the just-dropped caches.
+      val oldV = v
       v = vNew
       v.blocks.persist(StorageLevel.MEMORY_AND_DISK_SER)
       v.blocks.count()
-      iter += 1
-    }
 
-    v.blocks.unpersist(true)
-    at.blocks.unpersist(true)
+      oldV.blocks.unpersist(true)
+      av.blocks.unpersist(true)
+      atav.blocks.unpersist(true)
+      iter += 1
+      }
+    } finally {
+      v.blocks.unpersist(true)
+      at.blocks.unpersist(true)
+    }
 
     val alpha = 1.0 / sigmaSqEstimate
     logger.info("Alpha strategy=PowerIteration(iter={}): sigma1_sq_est={}, alpha={}",
@@ -1075,8 +1384,8 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
   /** Dot product of two block vectors with identical block layout. */
   private def blockVectorDot(left: BlockMatrix, right: BlockMatrix): Double = {
     left.blocks.join(right.blocks).map { case (_, (l, r)) =>
-      val la = l.toArray
-      val ra = r.toArray
+      val la = MatrixInternals.blockValues(l)
+      val ra = MatrixInternals.blockValues(r)
       require(la.length == ra.length, s"Cannot dot blocks of different sizes: ${la.length} vs ${ra.length}")
       var idx = 0
       var sum = 0.0
@@ -1171,33 +1480,127 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
 
     val eye = MatrixInternals.eyeBlockMatrix(n, 1.0, matrix.rowsPerBlock, matrix.colsPerBlock, iterativeStorageLevel, matrix)
 
+    var eyeAligned: BlockMatrix = null
+
+    def alignedEyeFor(operand: BlockMatrix): Option[BlockMatrix] = {
+      operand.blocks.partitioner match {
+        case Some(hp: HashPartitioner) =>
+          if (eyeAligned == null || eyeAligned.blocks.getNumPartitions != hp.numPartitions) {
+            if (eyeAligned != null) {
+              eyeAligned.blocks.unpersist(true)
+            }
+            eyeAligned = new BlockMatrix(
+              eye.blocks.partitionBy(new HashPartitioner(hp.numPartitions)),
+              matrix.rowsPerBlock, matrix.colsPerBlock, n, n)
+            eyeAligned.blocks.persist(storageLevel)
+          }
+          Some(eyeAligned)
+        case _ => None
+      }
+    }
+
+    def eyeCombine(operand: BlockMatrix, eyeScale: Double, operandScale: Double): BlockMatrix = {
+      alignedEyeFor(operand) match {
+        case Some(eyeA) =>
+          val combined = BlockMatrixOps.narrowCombineBlocks(eyeA.blocks, operand.blocks,
+            (eOpt: Option[Matrix], oOpt: Option[Matrix]) => (eOpt, oOpt) match {
+              case (Some(e), Some(o)) => BlockMatrixOps.combineScaled(e, o, eyeScale, operandScale)
+              case (Some(e), None)    => MatrixInternals.scaleDenseCopy(e, eyeScale)
+              case (None, Some(o))    => MatrixInternals.scaleDenseCopy(o, operandScale)
+              case (None, None)       =>
+                throw new IllegalStateException("narrowCombineBlocks produced (None, None)")
+            })
+          new BlockMatrix(combined, matrix.rowsPerBlock, matrix.colsPerBlock, n, n)
+        case None =>
+          val scaledEye = if (eyeScale == 1.0) eye else MatrixInternals.scaleBlockMatrix(eye, eyeScale)
+          // MLlib fallback. Preserve exact semantics for the scales in use
+          // (1.0 / -1.0); implement the general case rather than silently
+          // treating any non-1.0 scale as subtraction.
+          operandScale match {
+            case 1.0  => scaledEye.add(operand)
+            case -1.0 => scaledEye.subtract(operand)
+            case s    => scaledEye.add(MatrixInternals.scaleBlockMatrix(operand, s))
+          }
+      }
+    }
+
+    def stableAdd(l: BlockMatrix, r: BlockMatrix): BlockMatrix = {
+      if (BlockMatrixOps.coPartitioned(l.blocks, r.blocks)) {
+        val combined = BlockMatrixOps.narrowCombineBlocks(l.blocks, r.blocks,
+          (aOpt: Option[Matrix], bOpt: Option[Matrix]) => (aOpt, bOpt) match {
+            case (Some(a), Some(b)) => BlockMatrixOps.addBlocks(a, b)
+            case (Some(a), None)    => a
+            case (None, Some(b))    => b
+            case (None, None)       =>
+              throw new IllegalStateException("narrowCombineBlocks produced (None, None)")
+          })
+        new BlockMatrix(combined, matrix.rowsPerBlock, matrix.colsPerBlock, n, n)
+      } else {
+        l.add(r)
+      }
+    }
+
+    def correctionFrom(residual: BlockMatrix, ord: Int): (BlockMatrix, Seq[BlockMatrix]) = {
+      var correction = eyeCombine(residual, 1.0, 1.0)
+      val powers = buildHyperpowerPowers(residual, ord - 1, midSplits, storageLevel)
+      powers.foreach { p =>
+        correction = stableAdd(correction, p)
+      }
+      (correction, powers)
+    }
+
     var converged = false
+    var stalled = false
     var iter = 0
     var lastMetric = Double.MaxValue
+    var stallCount = 0
 
-    while (iter < config.maxIter && !converged) {
-      iter += 1
-      val ax = matrix.multiply(x, midSplits)
-      ax.blocks.persist(storageLevel)
-
-      val residual = eye.subtract(ax)
-      residual.blocks.persist(storageLevel)
-      val shouldCheckConvergence = iter == 1 || iter % convergenceCheckInterval == 0
-      val metricOpt = if (shouldCheckConvergence) {
-        val metric = math.sqrt(new BlockMatrixOps(residual).frobeniusNormSquared()) / n
-        logger.debug("{} iter={}: ||I - A*X||_F / n = {}", algorithmName, iter, metric)
-        Some(metric)
-      } else {
-        logger.debug("{} iter={}: skipping convergence check (last checked metric={})",
-          algorithmName, iter, lastMetric)
-        None
+    // Advance the iterate X <- X · C. persist() alone is lazy: materialize the
+    // new iterate with an action BEFORE unpersisting its parents, otherwise the
+    // next iteration rebuilds X through caches that were just dropped — up to
+    // the full iteration history when checkpointing is off. This matches the
+    // recursive inverse's materialize-then-release discipline. Checkpointing
+    // still only happens every `checkpointEvery` iterations; count() always
+    // runs so the persisted cache is actually populated.
+    def updateX(correction: BlockMatrix, extraPowers: Seq[BlockMatrix]): Unit = {
+      val oldX = x
+      x = multiplyCollectFreeShuffle(oldX, correction, midSplits)
+      x.blocks.persist(storageLevel)
+      if (iter % checkpointEvery == 0) {
+        MatrixInternals.maybeCheckpoint(x.blocks, config.useCheckpoints)
       }
+      x.blocks.count()
+      oldX.blocks.unpersist(true)
+      extraPowers.foreach(_.blocks.unpersist(true))
+    }
+
+    var completed = false
+    try {
+    while (iter < config.maxIter && !converged && !stalled) {
+      iter += 1
+      // Per-iteration caches. The per-iteration finally below releases them:
+      // no-ops on the happy path (the explicit unpersists already ran, after
+      // updateX materialized the dependent iterate), best-effort releases on
+      // any exception so a failed run does not pin full-matrix caches.
+      var ax: BlockMatrix = null
+      var residual: BlockMatrix = null
+      var axNew: BlockMatrix = null
+      var residualNew: BlockMatrix = null
+      var extraPowers: Seq[BlockMatrix] = Seq.empty
+      var fusedRef: Option[RDD[((Int, Int), (Matrix, Double))]] = None
+      try {
+        ax = multiplyCollectFreeShuffle(matrix, x, midSplits)
+        ax.blocks.persist(storageLevel)
+        val shouldCheckConvergence = iter == 1 || iter % convergenceCheckInterval == 0
 
       // Adaptive alpha refinement: after first iteration, use the residual
-      // to improve our estimate of σ₁² and thus α.
+      // to improve our estimate of σ₁² and thus α. Needs a real residual
+      // BlockMatrix (refineAlphaAdaptive consumes it), so never use the fused path.
       if (iter == 1 && config.alphaStrategy == AlphaStrategy.Adaptive) {
-        val metric = metricOpt.getOrElse(
-          throw new IllegalStateException("Adaptive alpha requires a first-iteration convergence metric."))
+        residual = eyeCombine(ax, 1.0, -1.0)
+        residual.blocks.persist(storageLevel)
+        val metric = math.sqrt(new BlockMatrixOps(residual).frobeniusNormSquared()) / n
+        logger.debug("{} iter={}: ||I - A*X||_F / n = {}", algorithmName, iter, metric)
         val refinedAlpha = refineAlphaAdaptive(currentAlpha, residual, n, iter)
         if (refinedAlpha != currentAlpha) {
           // Restart with refined alpha
@@ -1208,9 +1611,9 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
           MatrixInternals.maybeCheckpoint(x.blocks, config.useCheckpoints)
 
           // Recompute residual with new X
-          val axNew = matrix.multiply(x, midSplits)
+          axNew = multiplyCollectFreeShuffle(matrix, x, midSplits)
           axNew.blocks.persist(storageLevel)
-          val residualNew = eye.subtract(axNew)
+          residualNew = eyeCombine(axNew, 1.0, -1.0)
           residualNew.blocks.persist(storageLevel)
           val metricNew = math.sqrt(new BlockMatrixOps(residualNew).frobeniusNormSquared()) / n
           logger.info("{}: Adaptive alpha refined: alpha={} -> {}, metric={} -> {}",
@@ -1231,18 +1634,9 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
           }
 
           if (!converged) {
-            val (correction, extraPowers) = buildHyperpowerCorrection(
-              eye, residualNew, currentOrder, midSplits, storageLevel)
-            val xNew = x.multiply(correction, midSplits)
-            val oldX = x
-            x = xNew
-            x.blocks.persist(storageLevel)
-            if (iter % checkpointEvery == 0) {  // iter is 1 here
-              MatrixInternals.maybeCheckpoint(x.blocks, config.useCheckpoints)
-              x.blocks.count()
-            }
-            oldX.blocks.unpersist(true)
-            extraPowers.foreach(_.blocks.unpersist(true))
+            val (correction, powers) = correctionFrom(residualNew, currentOrder)
+            extraPowers = powers
+            updateX(correction, powers)
           }
 
           residualNew.blocks.unpersist(true)
@@ -1259,18 +1653,9 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
           }
 
           if (!converged) {
-            val (correction, extraPowers) = buildHyperpowerCorrection(
-              eye, residual, currentOrder, midSplits, storageLevel)
-            val xNew = x.multiply(correction, midSplits)
-            val oldX = x
-            x = xNew
-            x.blocks.persist(storageLevel)
-            if (iter % checkpointEvery == 0) {
-              MatrixInternals.maybeCheckpoint(x.blocks, config.useCheckpoints)
-              x.blocks.count()
-            }
-            oldX.blocks.unpersist(true)
-            extraPowers.foreach(_.blocks.unpersist(true))
+            val (correction, powers) = correctionFrom(residual, currentOrder)
+            extraPowers = powers
+            updateX(correction, powers)
           }
 
           residual.blocks.unpersist(true)
@@ -1278,6 +1663,55 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
         }
       } else {
         // Normal iteration (not first-iteration adaptive refinement)
+        var correction: BlockMatrix = null
+        var resFrobSq: Option[Double] = None
+
+        if (currentOrder == 2) {
+          alignedEyeFor(ax) match {
+            case Some(eyeA) =>
+              val fused = BlockMatrixOps.narrowFusedCorrection(eyeA, ax)
+              fused.persist(storageLevel)
+              correction = new BlockMatrix(
+                fused.mapPartitions(it => it.map { case (k, (m, _)) => (k, m) }, preservesPartitioning = true),
+                matrix.rowsPerBlock, matrix.colsPerBlock, n, n)
+              if (shouldCheckConvergence) {
+                resFrobSq = Some(fused.map(_._2._2).sum())
+              }
+              fusedRef = Some(fused)
+            case None =>
+              residual = eye.subtract(ax)
+              residual.blocks.persist(storageLevel)
+              correction = eye.add(residual)
+          }
+        } else {
+          residual = eyeCombine(ax, 1.0, -1.0)
+          residual.blocks.persist(storageLevel)
+          val built = correctionFrom(residual, currentOrder)
+          correction = built._1
+          extraPowers = built._2
+        }
+
+        val metricOpt = if (shouldCheckConvergence) {
+          val rSq = if (residual != null) {
+            new BlockMatrixOps(residual).frobeniusNormSquared()
+          } else {
+            resFrobSq.getOrElse {
+              fusedRef match {
+                case Some(fused) => fused.map(_._2._2).sum()
+                case None =>
+                  throw new IllegalStateException("Convergence check requires residual or fused correction")
+              }
+            }
+          }
+          val metric = math.sqrt(rSq) / n
+          logger.debug("{} iter={}: ||I - A*X||_F / n = {}", algorithmName, iter, metric)
+          Some(metric)
+        } else {
+          logger.debug("{} iter={}: skipping convergence check (last checked metric={})",
+            algorithmName, iter, lastMetric)
+          None
+        }
+
         metricOpt.foreach { metric =>
           // Adaptive order: reduce hyperpower order as residual shrinks.
           // Use ||R||_F / sqrt(n) as a proxy for spectral radius rho(R).
@@ -1296,33 +1730,79 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
               "Consider using a smaller alpha or preconditioning.",
               algorithmName, iter, metric, lastMetric)
           }
+          // Stall stop: the metric must strictly decrease between consecutive
+          // checks. At the floating-point noise floor (~u·κ) or under
+          // divergence it no longer does, and the remaining iterations only
+          // burn multiplies without getting closer to the tolerance. A
+          // slowly-but-monotonically improving run (ill-conditioned plateau)
+          // is never stopped.
+          if (config.stallPatience > 0 && lastMetric != Double.MaxValue && lastMetric > config.tolerance) {
+            if (metric < lastMetric) {
+              stallCount = 0
+            } else {
+              stallCount += 1
+              if (stallCount >= config.stallPatience) {
+                logger.warn("{}: convergence metric failed to improve for {} consecutive checks " +
+                  "(metric={}, prev={}). Stopping at iter={}; returning the best iterate so far.",
+                  algorithmName, stallCount, metric, lastMetric, iter)
+                stalled = true
+              }
+            }
+          }
           lastMetric = metric
           if (metric < config.tolerance) {
             converged = true
           }
         }
 
-        if (!converged) {
-          val (correction, extraPowers) = buildHyperpowerCorrection(
-            eye, residual, currentOrder, midSplits, storageLevel)
-          val xNew = x.multiply(correction, midSplits)
-          val oldX = x
-          x = xNew
-          x.blocks.persist(storageLevel)
-          if (iter % checkpointEvery == 0) {
-            MatrixInternals.maybeCheckpoint(x.blocks, config.useCheckpoints)
-            x.blocks.count()
-          }
-          oldX.blocks.unpersist(true)
+        if (!converged && !stalled) {
+          updateX(correction, extraPowers)
+        } else {
           extraPowers.foreach(_.blocks.unpersist(true))
         }
 
-        residual.blocks.unpersist(true)
+        fusedRef.foreach(_.unpersist(true))
+        if (residual != null) {
+          residual.blocks.unpersist(true)
+        }
         ax.blocks.unpersist(true)
+      }
+      } finally {
+        // Happy path: no-ops (already explicitly unpersisted after updateX).
+        // Exception path: releases this iteration's caches before rethrowing.
+        fusedRef.foreach(_.unpersist(false))
+        if (residual != null) {
+          residual.blocks.unpersist(false)
+        }
+        if (axNew != null) {
+          axNew.blocks.unpersist(false)
+        }
+        if (residualNew != null) {
+          residualNew.blocks.unpersist(false)
+        }
+        extraPowers.foreach(_.blocks.unpersist(false))
+        if (ax != null) {
+          ax.blocks.unpersist(false)
+        }
+      }
+    }
+    completed = true
+    } finally {
+      eye.blocks.unpersist(false)
+      if (eyeAligned != null) eyeAligned.blocks.unpersist(true)
+      if (!completed) {
+        // The run failed: release the current iterate so the rethrown
+        // exception does not leave its full-matrix cache pinned.
+        try { x.blocks.unpersist(false) } catch { case _: Throwable => () }
       }
     }
 
-    if (!converged) {
+    if (stalled) {
+      logger.warn("{} stopped early after {} iterations due to stall (stallPatience={}). " +
+        "Last checked metric: {}. The returned iterate did not reach tolerance={}; " +
+        "consider a better alpha strategy or regularization.",
+        algorithmName, iter, config.stallPatience, lastMetric, config.tolerance)
+    } else if (!converged) {
       logger.warn("{} did not converge after {} iterations. Last checked metric: {}",
         algorithmName, config.maxIter, lastMetric)
     }

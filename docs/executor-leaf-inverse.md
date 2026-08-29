@@ -132,6 +132,25 @@ matrix.inverse(RecursiveInverseConfig(multiplyStrategy = MultiplyStrategy.Mllib)
 `MultiplyStrategy` is `Mllib | CollectFree | Grid | Auto`. All four are retained
 as first-class options; `Auto` only routes between `Grid` and `CollectFree`.
 
+### Batch inversion of many matrices
+
+`invertMany` inverts a batch of independent square matrices in a single Spark
+job (one shuffle + one `mapPartitions`), instead of one driver action per
+matrix. Every matrix must be square and share the same block sizing; their
+dimensions may differ. Results are returned in input order.
+
+```scala
+import sparkinverse.syntax.block._
+
+val inverses: Seq[BlockMatrix] = invertMany(matrices) // one job for the whole batch
+```
+
+This is a standalone batch API, not part of the recursive `inverse`: the
+Schur-complement recursion's leaves are sequentially dependent (each leaf's
+input is the Schur complement of the previous leaf's output), so there is no
+set of independent leaves to batch inside one `inverse()` call. `invertMany`
+serves the genuinely independent case — many separate matrices at once.
+
 ## Benchmarks
 
 All on `local[*]`, `limit = 32`, `useCheckpoints = false`,
@@ -231,7 +250,8 @@ sizes and prints time + job count + a correctness check.
 
 ## Test status
 
-- `sbt test`: 72 tests pass, 1 canceled (the gated benchmark).
+- `sbt test`: 75 tests pass, 2 canceled (the gated benchmarks).
+- `invertMany` (batch inversion) is covered by unit tests in `TestInverse` (correctness, ordering, `A·A⁻¹ ≈ I`, empty-input rejection) and the gated `BatchedLeafBenchmark`, which shows the batch starts 1 job vs `k` jobs for collecting each inverse separately.
 - New unit tests: `ExecutorInverseHelpersTest` covers the executor-side dense
   inversion helpers (LU throw-on-singular, SVD pseudo-inverse fallback,
   block-structure-preserving slicing incl. partial edge blocks).
