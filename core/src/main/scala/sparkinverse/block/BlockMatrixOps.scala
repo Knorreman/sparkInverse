@@ -332,6 +332,31 @@ private[sparkinverse] object BlockMatrixOps {
     try invertDenseLu(colMajor, n)
     catch { case _: IllegalArgumentException => invertDenseSvd(colMajor, n) }
 
+  private lazy val denseBlas: Option[dev.ludovic.netlib.blas.BLAS] =
+    try Some(dev.ludovic.netlib.blas.BLAS.getInstance())
+    catch { case _: Throwable => None }
+
+  /** Densify a block into a non-transposed column-major DenseMatrix (identity
+    * for blocks that already are). Used to feed raw dgemm.
+    */
+  private[sparkinverse] def densified(m: Matrix): DenseMatrix = m match {
+    case d: DenseMatrix if !d.isTransposed => d
+    case other => new DenseMatrix(other.numRows, other.numCols, other.toArray).asInstanceOf[DenseMatrix]
+  }
+
+  /** acc += a · b for column-major dense blocks via native dgemm with beta = 1
+    * (audit #4: the Grid multiply used to allocate a fresh gemm output plus an
+    * addBlocks clone for EVERY inner index instead of accumulating). `acc` is
+    * mutated in place; it must be owned by the caller (a fresh multiplyBlocks
+    * result), never a cached/shared block.
+    */
+  private[sparkinverse] def gemmAccumulate(a: DenseMatrix, b: DenseMatrix, acc: DenseMatrix): Unit = {
+    require(a.numRows == acc.numRows && b.numCols == acc.numCols && a.numCols == b.numRows,
+      s"gemmAccumulate shape mismatch: (${acc.numRows}x${acc.numCols}) += (${a.numRows}x${a.numCols})·(${b.numRows}x${b.numCols})")
+    denseBlas.foreach(_.dgemm("N", "N", a.numRows, b.numCols, a.numCols, 1.0,
+      a.values, a.numRows, b.values, b.numRows, 1.0, acc.values, acc.numRows))
+  }
+
   /** Scatter blocks into a full column-major n×n array. Dense non-transposed
     * blocks copy per column with contiguous `System.arraycopy` instead of
     * cloning the block through the boxed `Matrix.toArray` (audit #5); sparse
@@ -1172,30 +1197,41 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
     }
 
     val productBlocks = leftTagged.union(rightTagged).groupByKey(gridPart).flatMap { case (_, blocks) =>
-      val leftByI = mutable.HashMap.empty[Int, mutable.HashMap[Int, Matrix]]
-      val rightByK = mutable.HashMap.empty[Int, mutable.HashMap[Int, Matrix]]
+      val leftByI = mutable.HashMap.empty[Int, mutable.HashMap[Int, DenseMatrix]]
+      val rightByK = mutable.HashMap.empty[Int, mutable.HashMap[Int, DenseMatrix]]
       blocks.foreach { tb =>
+        // Densify once per (block, role): raw dgemm needs non-transposed
+        // column-major operands (sparse/transposed blocks would otherwise be
+        // re-densified per inner product inside multiplyBlocks).
         if (tb.isLeft) {
-          leftByI.getOrElseUpdate(tb.idxA, mutable.HashMap.empty[Int, Matrix]).put(tb.idxB, tb.block)
+          leftByI.getOrElseUpdate(tb.idxA, mutable.HashMap.empty[Int, DenseMatrix]).put(tb.idxB, BlockMatrixOps.densified(tb.block))
         } else {
-          rightByK.getOrElseUpdate(tb.idxA, mutable.HashMap.empty[Int, Matrix]).put(tb.idxB, tb.block)
+          rightByK.getOrElseUpdate(tb.idxA, mutable.HashMap.empty[Int, DenseMatrix]).put(tb.idxB, BlockMatrixOps.densified(tb.block))
         }
       }
       // Each output block (i, k) in this grid tile is computed exactly once:
-      // C(i, k) = sum_j A(i, j) * B(j, k).
+      // C(i, k) = sum_j A(i, j) * B(j, k), accumulated into ONE gemm output
+      // (beta = 1) instead of a fresh product + clone per inner index.
+      val useGemm = BlockMatrixOps.denseBlas.isDefined
       (for (i <- leftByI.keys; k <- rightByK.keys) yield {
         val aRow = leftByI(i)
         val bCol = rightByK(k)
-        var acc: Matrix = null
+        var acc: DenseMatrix = null
         aRow.foreach { case (j, a) =>
           bCol.get(j) match {
             case Some(b) =>
-              val prod = BlockMatrixOps.multiplyBlocks(a, b)
-              acc = if (acc == null) prod else BlockMatrixOps.addBlocks(acc, prod)
+              if (acc == null) {
+                val prod = BlockMatrixOps.multiplyBlocks(a, b)
+                acc = BlockMatrixOps.densified(prod)
+              } else if (useGemm) {
+                BlockMatrixOps.gemmAccumulate(a, b, acc)
+              } else {
+                acc = BlockMatrixOps.densified(BlockMatrixOps.addBlocks(acc, BlockMatrixOps.multiplyBlocks(a, b)))
+              }
             case None =>
           }
         }
-        ((i, k), acc)
+        ((i, k), acc: Matrix)
       }).filter { case (_, m) => m != null }.iterator
     }
 
