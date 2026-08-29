@@ -305,6 +305,17 @@ The benchmark apps force Spark execution before recording timings. Large matrix 
 sbt core/test
 ```
 
+### JVM requirements for tests
+
+The test suite shares a JVM with Hadoop, whose security stack uses
+`javax.security.auth.Subject.getSubject` — removed from active JDK support
+after Java 21 (`UnsupportedOperationException: getSubject` during
+`setCheckpointDir` on Java 23+). Run tests on Java 21 or earlier:
+
+```bash
+sbt -java-home <path-to-jdk-21> core/test
+```
+
 ## Requirements
 
 - Scala 2.13+

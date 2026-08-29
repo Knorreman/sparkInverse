@@ -749,10 +749,11 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
     svd.U.multiply(invS).multiply(svd.V.transpose).toBlockMatrix(colsPerBlock, rowsPerBlock).transpose
   }
 
-  /** LU-based local matrix inversion using Apache Commons Math.
+  /** LU-based local matrix inversion, inverse of a driver-collected n×n matrix.
     *
-    * Uses LU decomposition with partial pivoting, which is ~2× faster than SVD
-    * for the base case (matrices up to ~4096 elements / 64×64).
+    * Factors with native LAPACK (dgetrf/dgetri) when available and falls back
+    * to an in-JVM LU otherwise. Refuses n beyond `MaxDriverFactoredSize`
+    * (it collects and factors the whole matrix on the driver).
     *
     * On singular or near-singular matrices, throws IllegalArgumentException
     * (caller should fallback to SVD or pseudo-inverse).

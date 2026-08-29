@@ -51,3 +51,15 @@ spark-events/
 
 ### AI coding agent artifacts ###
 .codex/
+.claude/
+.opencode/
+
+### Local JVM / IDE artifacts ###
+.jvmopts
+.metals/
+.sbt-launch-dir/
+.sbt-launch-ext/
+.sbt-socket/
+.run-user/
+.xdg-runtime/
+package.json

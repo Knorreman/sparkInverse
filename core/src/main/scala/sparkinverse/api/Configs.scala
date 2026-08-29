@@ -170,7 +170,10 @@ final case class IterativeInverseConfig(
   /** Metric threshold below which adaptive order falls back to 2.
     * Only used when `adaptiveOrder` is true. The metric is ‖I - A·X‖_F / √n,
     * which is a better proxy for the spectral radius ρ(R) than ‖R‖_F / n.
-    * Default 0.3 means: switch to order 2 when ρ(R) is estimated below ~0.3.
+    * Default 0.3 is deliberately well below the order-2/order-3 crossover
+    * (ρ ≈ 0.67, where third-order's extra multiplies break even): 0.3 means
+    * the run switches to the cheap order-2 update only once convergence is
+    * clearly underway, giving up at most a little end-stage acceleration.
     */
   adaptiveOrderFallback: Double = 0.3
 )

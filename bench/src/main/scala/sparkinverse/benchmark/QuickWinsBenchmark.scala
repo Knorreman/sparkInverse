@@ -24,6 +24,7 @@ object QuickWinsBenchmark {
   def main(args: Array[String]): Unit = {
     val map = args.sliding(2, 2).collect { case Array(k, v) if k.startsWith("--") => k.drop(2) -> v }.toMap
     val sizes = map.get("sizes").map(_.split(",").filter(_.nonEmpty).map(_.toInt).toSeq).getOrElse(Seq(512, 1024))
+    val reps = map.get("reps").map(_.toInt).getOrElse(1)
 
     val conf = new SparkConf()
       .setAppName("sparkInverse-quickwins-benchmark")
@@ -44,7 +45,7 @@ object QuickWinsBenchmark {
       for (n <- sizes) {
         benchIterative(sc, n, "well-conditioned", moderate = false)
         benchIterative(sc, n, "moderate-conditioned (tol=1e-15, maxIter=30)", moderate = true)
-        benchRecursive(sc, n)
+        benchRecursive(sc, n, reps)
       }
 
       // Audit #5: leaf-dominated cases. limit >= n => the whole matrix is one
@@ -244,11 +245,12 @@ object QuickWinsBenchmark {
     }
   }
 
-  private def benchRecursive(sc: SparkContext, n: Int): Unit = {
+  private def benchRecursive(sc: SparkContext, n: Int, reps: Int = 1): Unit = {
     val mat = wellConditioned(sc, n, 32)
     try {
       println()
-      println(s"=== recursive inverse n=$n, blockSize=32, limit=128 ===")
+      println(s"=== recursive inverse n=$n, blockSize=32, limit=128 ($reps reps) ===")
+      for (rep <- 0 until reps) {
       val jobs = new AtomicInteger(0)
       val shuffleBytes = new java.util.concurrent.atomic.AtomicLong(0)
       val listener = new SparkListener {
@@ -272,7 +274,8 @@ object QuickWinsBenchmark {
       product.blocks.unpersist(true)
       inv.blocks.unpersist(true)
 
-      println(f"  recursive               time=${ms}%8.0f ms   jobs=$jobCount%4d   shuffle=$shuffleMb%7.1f MB   rmse=$rmse%.3e")
+      println(f"  recursive [rep $rep]     time=${ms}%8.0f ms   jobs=$jobCount%4d   shuffle=$shuffleMb%7.1f MB   rmse=$rmse%.3e")
+      }
     } finally {
       mat.blocks.unpersist(true)
     }
