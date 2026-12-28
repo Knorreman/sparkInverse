@@ -55,6 +55,45 @@ object AlphaStrategy {
   case object Adaptive extends AlphaStrategy
 }
 
+// ── Block-multiply strategy for the recursive inverse ───────────────────────
+//
+// `inverseInternal` performs several block matrix multiplies per recursion
+// node. Spark MLlib's `BlockMatrix.multiply` collects block layouts to the
+// driver via `simulateMultiply` (2 driver actions per multiply), which is the
+// dominant source of "many small tasks". The alternatives below stay inside the
+// RDD DAG (no driver action).
+//
+sealed trait MultiplyStrategy
+
+object MultiplyStrategy {
+  /** Spark MLlib `BlockMatrix.multiply`. Collects block layouts to the driver
+    * (2 driver actions per multiply). Baseline for benchmarking.
+    */
+  case object Mllib extends MultiplyStrategy
+
+  /** Collect-free shuffle multiply: flatMap -> partitionBy(mid) ->
+    * mapPartitions -> reduceByKey. Two shuffle stages, no driver action.
+    */
+  case object CollectFree extends MultiplyStrategy
+
+  /** SUMMA-style 2D grid multiply using MLlib's `GridPartitioner`: left blocks
+    * are replicated across their output row-band and right blocks across their
+    * output col-band, then cogrouped by grid partition so each output block is
+    * computed in exactly one partition. One shuffle stage, no driver action,
+    * no final reduceByKey. Default.
+    */
+  case object Grid extends MultiplyStrategy
+
+  /** Pick `Grid` when its per-partition working set is small enough that the
+    * block replication it does is cheaper than the two-shuffle `CollectFree`
+    * path; otherwise fall back to `CollectFree`. This keeps the SUMMA speedup
+    * for small/medium matrices (where job-launch overhead and shuffle volume
+    * dominate) while avoiding Grid's replication/memory cost for large,
+    * block-heavy matrices. Default strategy.
+    */
+  case object Auto extends MultiplyStrategy
+}
+
 final case class RecursiveInverseConfig(
   limit: Int = 4096,
   midSplits: Int = 1,
@@ -68,7 +107,25 @@ final case class RecursiveInverseConfig(
     * Only affects `pseudoInverse`, not `inverse`.
     * Default 0.0 preserves standard Moore-Penrose behavior.
     */
-  regularizationLambda: Double = 0.0
+  regularizationLambda: Double = 0.0,
+
+  /** When true, invert the small base-case / leaf matrices on the driver via
+    * `localInverse()` (collecting blocks to the driver), which is the original
+    * behaviour and triggers one driver action per leaf. When false (default),
+    * leaves are inverted on a single executor inside the RDD DAG via
+    * `BlockMatrixOps.localInverseOnExecutor`, so no per-leaf driver action is
+    * triggered and the whole recursion stays lazy.
+    *
+    * Kept primarily as an A/B switch for benchmarking and regression checks.
+    */
+  driverLeafInverse: Boolean = false,
+
+  /** Block-multiply strategy used inside `inverseInternal`. Default `Grid`
+    * (one-shuffle, collect-free). `Mllib` is the original collect-based
+    * baseline; `CollectFree` is a two-shuffle collect-free variant. Kept as an
+    * A/B switch for benchmarking.
+    */
+  multiplyStrategy: MultiplyStrategy = MultiplyStrategy.Auto
 )
 
 final case class IterativeInverseConfig(
@@ -90,6 +147,18 @@ final case class IterativeInverseConfig(
     */
   convergenceCheckInterval: Int = 1,
 
+  /** Stop the iteration early when the convergence metric fails to improve for
+    * this many consecutive checks. "Improve" means ANY strict decrease — even
+    * a 1-ulp one — so a run on an ill-conditioned plateau that keeps strictly
+    * decreasing (however slowly) is never stopped; the rule only fires once
+    * the metric has truly stopped decreasing, i.e. at the floating-point noise
+    * floor (~u·κ) or under divergence (bad initial α), where every remaining
+    * iteration only burns distributed multiplies without ever reaching
+    * `tolerance`. A run that reaches `tolerance` is never affected. Set to 0
+    * to disable and always iterate up to `maxIter`.
+    */
+  stallPatience: Int = 3,
+
   /** When true, reduce the hyperpower order as the residual shrinks.
     * Start at the configured order when far from convergence, then drop to
     * order 2 (Newton-Schulz) once ‖R‖_F / √n falls below `adaptiveOrderFallback`.
@@ -101,7 +170,10 @@ final case class IterativeInverseConfig(
   /** Metric threshold below which adaptive order falls back to 2.
     * Only used when `adaptiveOrder` is true. The metric is ‖I - A·X‖_F / √n,
     * which is a better proxy for the spectral radius ρ(R) than ‖R‖_F / n.
-    * Default 0.3 means: switch to order 2 when ρ(R) is estimated below ~0.3.
+    * Default 0.3 is deliberately well below the order-2/order-3 crossover
+    * (ρ ≈ 0.67, where third-order's extra multiplies break even): 0.3 means
+    * the run switches to the cheap order-2 update only once convergence is
+    * clearly underway, giving up at most a little end-stage acceleration.
     */
   adaptiveOrderFallback: Double = 0.3
 )

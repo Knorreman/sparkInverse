@@ -95,9 +95,11 @@ final class CoordinateMatrixOps private[sparkinverse] (val matrix: CoordinateMat
 
   private def add(left: CoordinateMatrix, right: CoordinateMatrix): CoordinateMatrix = {
     val partitioner = new HashPartitioner(estimatedPartitionCountFor(right))
+    // reduceByKey already shuffles into `partitioner` and combines duplicate
+    // (i,j) keys map-side; pre-partitioning both operands was a full extra
+    // shuffle stage with no combining.
     val entries = keyedEntries(left.entries)
-      .partitionBy(partitioner)
-      .union(keyedEntries(right.entries).partitionBy(partitioner))
+      .union(keyedEntries(right.entries))
       .reduceByKey(partitioner, _ + _)
       .filter { case (_, sum) => sum != 0.0 }
       .map { case ((i, j), v) => MatrixEntry(i, j, v) }
@@ -108,9 +110,10 @@ final class CoordinateMatrixOps private[sparkinverse] (val matrix: CoordinateMat
 
   private def subtract(left: CoordinateMatrix, right: CoordinateMatrix): CoordinateMatrix = {
     val partitioner = new HashPartitioner(estimatedPartitionCountFor(right))
+    // Same single-shuffle shape as `add`: one reduceByKey with map-side
+    // combining instead of two no-combine partitionBy shuffles + a narrow reduce.
     val entries = keyedEntries(left.entries)
-      .partitionBy(partitioner)
-      .union(keyedEntries(right.entries, scale = -1.0).partitionBy(partitioner))
+      .union(keyedEntries(right.entries, scale = -1.0))
       .reduceByKey(partitioner, _ + _)
       .filter { case (_, sum) => sum != 0.0 }
       .map { case ((i, j), v) => MatrixEntry(i, j, v) }

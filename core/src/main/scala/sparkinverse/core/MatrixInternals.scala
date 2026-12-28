@@ -1,6 +1,6 @@
 package sparkinverse.core
 
-import org.apache.spark.mllib.linalg.{DenseMatrix, Matrix}
+import org.apache.spark.mllib.linalg.{DenseMatrix, Matrix, SparseMatrix}
 import org.apache.spark.mllib.linalg.distributed.{BlockMatrix, CoordinateMatrix, MatrixEntry}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.storage.StorageLevel
@@ -15,8 +15,25 @@ private[sparkinverse] object MatrixInternals {
     }
   }
 
+  /** The block's raw column-major values without cloning where the layout
+    * permits (dense, non-transposed). Callers must treat the result as
+    * read-only — it may alias the block's backing array. Falls back to
+    * `Matrix.toArray` for sparse or transposed blocks.
+    *
+    * `Matrix.toArray` on a `DenseMatrix` fills a fresh `Array[Double]` through
+    * the unspecialized `foreachActive`, boxing Int/Double per element on
+    * Scala 2.13 — a significant allocation/GC cost inside per-block loops.
+    */
+  private[sparkinverse] def blockValues(mat: Matrix): Array[Double] = mat match {
+    case d: DenseMatrix if !d.isTransposed => d.values
+    case _ => mat.toArray
+  }
+
   def scaleDenseCopy(mat: Matrix, scale: Double): Matrix = {
-    val arr = mat.toArray
+    val arr = mat match {
+      case d: DenseMatrix if !d.isTransposed => java.util.Arrays.copyOf(d.values, d.values.length)
+      case _ => mat.toArray
+    }
     var i = 0
     while (i < arr.length) {
       arr(i) *= scale
@@ -34,11 +51,27 @@ private[sparkinverse] object MatrixInternals {
   def eyeBlockMatrix(n: Long, value: Double, rowsPerBlock: Int, colsPerBlock: Int, storageLevel: StorageLevel,
                      template: BlockMatrix): BlockMatrix = {
     val sc = template.blocks.sparkContext
-    val diagonal = sc.range(start = 0, end = n).map(i => MatrixEntry(i, i, value))
-    val cm = new CoordinateMatrix(diagonal, n, n)
-    val bm = cm.toBlockMatrix(rowsPerBlock, colsPerBlock)
-    bm.blocks.persist(storageLevel)
-    bm
+    if (rowsPerBlock == colsPerBlock) {
+      val b = rowsPerBlock
+      val numBlocks = math.ceil(n.toDouble / b).toInt
+      val nParts = math.min(numBlocks, sc.defaultParallelism)
+      val blocks = sc.parallelize(0 until numBlocks, nParts).map { bi =>
+        val rows = math.min(b.toLong, n - bi.toLong * b).toInt
+        val colPtrs = Array.tabulate(rows + 1)(j => j)
+        val rowIndices = Array.tabulate(rows)(k => k)
+        val values = Array.fill(rows)(value)
+        ((bi, bi), new SparseMatrix(rows, rows, colPtrs, rowIndices, values): Matrix)
+      }
+      val bm = new BlockMatrix(blocks, rowsPerBlock, colsPerBlock, n, n)
+      bm.blocks.persist(storageLevel)
+      bm
+    } else {
+      val diagonal = sc.range(start = 0, end = n).map(i => MatrixEntry(i, i, value))
+      val cm = new CoordinateMatrix(diagonal, n, n)
+      val bm = cm.toBlockMatrix(rowsPerBlock, colsPerBlock)
+      bm.blocks.persist(storageLevel)
+      bm
+    }
   }
 
   def eyeCoordinateMatrix(n: Long, value: Double, storageLevel: StorageLevel,

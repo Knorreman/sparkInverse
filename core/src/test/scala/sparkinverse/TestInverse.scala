@@ -6,7 +6,7 @@ import org.apache.spark.mllib.linalg.distributed.{BlockMatrix, CoordinateMatrix,
 import org.apache.spark.storage.StorageLevel
 import org.apache.spark.{SparkConf, SparkContext}
 import org.scalatest.funsuite.AnyFunSuite
-import sparkinverse.api.{AlphaStrategy, IterativeInverseConfig, PseudoInverseSide, RecursiveInverseConfig}
+import sparkinverse.api.{AlphaStrategy, IterativeInverseConfig, MultiplyStrategy, PseudoInverseSide, RecursiveInverseConfig}
 import sparkinverse.block.BlockMatrixOps
 import sparkinverse.core.MatrixInternals
 import sparkinverse.coordinate.CoordinateMatrixOps
@@ -744,7 +744,8 @@ class TestInverse extends AnyFunSuite {
       limit = 2,
       midSplits = 2,
       useCheckpoints = false,
-      minBlockSizeForPersistence = 0
+      minBlockSizeForPersistence = 0,
+      multiplyStrategy = MultiplyStrategy.Grid
     )
 
     val inverse = matrix.inverse(config)
@@ -752,6 +753,110 @@ class TestInverse extends AnyFunSuite {
 
     val product = matrix.multiply(inverse, 2)
     assert(testMatrixSimilarity(product.toLocalMatrix(), identityBlockMatrix(n).toLocalMatrix(), 1e-6))
+  }
+
+  test("executor recursion handles missing blocks, different block storage, and a partial edge") {
+    val n = 13
+    val blockSize = 3
+    val dense = recursiveTestBlockMatrix(n, blockSize)
+    val blocks = dense.blocks
+      .filter { case (index, _) => index != (0, 4) }
+      .map {
+        case (index @ (4, 0), block) =>
+          val transposed = new DenseMatrix(block.numRows, block.numCols, block.transpose.toArray, isTransposed = true)
+          (index, transposed: Matrix)
+        case (index @ (2, 1), block: DenseMatrix) => (index, block.toSparse: Matrix)
+        case entry => entry
+      }
+    val input = new BlockMatrix(blocks, blockSize, blockSize, n, n)
+    val expected = breezeToDenseMatrix(BINV(denseMatrixToBreeze(input)))
+    val inverse = input.inverse(RecursiveInverseConfig(limit = 3, useCheckpoints = true))
+    try {
+      assert(inverse.blocks.getNumPartitions == 1)
+      assert(inverse.blocks.isCheckpointed)
+      assert(inverse.rowsPerBlock == blockSize && inverse.colsPerBlock == blockSize)
+      assert(testMatrixSimilarity(inverse.toLocalMatrix(), expected, 1e-12))
+    } finally {
+      inverse.blocks.unpersist(true)
+    }
+  }
+
+  test("fused Grid recursion handles odd grids, missing blocks, mixed storage, and keeps partition count steady") {
+    val n = 13
+    val blockSize = 3
+    val dense = recursiveTestBlockMatrix(n, blockSize)
+    val blocks = dense.blocks
+      .filter { case (index, _) => index != (0, 4) && index != (3, 1) }
+      .map {
+        case (index @ (4, 0), block) =>
+          val transposed = new DenseMatrix(block.numRows, block.numCols, block.transpose.toArray, isTransposed = true)
+          (index, transposed: Matrix)
+        case (index @ (2, 1), block: DenseMatrix) => (index, block.toSparse: Matrix)
+        case entry => entry
+      }
+      .repartition(numPartitions)
+      .persist(StorageLevel.MEMORY_ONLY)
+    val input = new BlockMatrix(blocks, blockSize, blockSize, n, n)
+    val expected = breezeToDenseMatrix(BINV(denseMatrixToBreeze(input)))
+    val config = RecursiveInverseConfig(
+      limit = 3,
+      midSplits = 1,
+      useCheckpoints = true,
+      minBlockSizeForPersistence = 0,
+      multiplyStrategy = MultiplyStrategy.Grid
+    )
+    val inverse = input.inverse(config)
+    try {
+      assert(inverse.blocks.isCheckpointed)
+      assert(inverse.rowsPerBlock == blockSize && inverse.colsPerBlock == blockSize)
+      assert(inverse.blocks.getNumPartitions <= math.max(numPartitions, numPartitions + config.unionCoalesceThreshold))
+      assert(testMatrixSimilarity(inverse.toLocalMatrix(), expected, 1e-11))
+    } finally {
+      inverse.blocks.unpersist(true)
+      blocks.unpersist(true)
+    }
+  }
+
+  test("GridPartitioner2 equality recognizes identical tilings for co-partitioning") {
+    val gp1 = BlockMatrixOps.GridPartitioner2(8, 8, 4)
+    val gp2 = BlockMatrixOps.GridPartitioner2(8, 8, 4)
+    val gp3 = BlockMatrixOps.GridPartitioner2(8, 8, 16)
+    assert(gp1 == gp2)
+    assert(gp1.hashCode() == gp2.hashCode())
+    assert(gp1 != gp3)
+    val r1 = sc.parallelize(Seq(((0, 0), new DenseMatrix(1, 1, Array(1.0)): Matrix))).partitionBy(gp1)
+    val r2 = sc.parallelize(Seq(((0, 0), new DenseMatrix(1, 1, Array(2.0)): Matrix))).partitionBy(gp2)
+    val r3 = sc.parallelize(Seq(((0, 0), new DenseMatrix(1, 1, Array(3.0)): Matrix))).partitionBy(gp3)
+    assert(BlockMatrixOps.coPartitioned(r1, r2))
+    assert(!BlockMatrixOps.coPartitioned(r1, r3))
+  }
+
+  test("computeGridTileProduct handles base matrix scaling, missing products, and partial edges") {
+    import scala.collection.mutable
+    val left = mutable.HashMap(
+      0 -> mutable.HashMap(0 -> new DenseMatrix(2, 2, Array(1.0, 2.0, 3.0, 4.0))),
+      1 -> mutable.HashMap(0 -> new DenseMatrix(1, 2, Array(5.0, 6.0)))
+    )
+    val right = mutable.HashMap(
+      0 -> mutable.HashMap(0 -> new DenseMatrix(2, 2, Array(2.0, 0.0, 1.0, 3.0))),
+      1 -> mutable.HashMap(0 -> new DenseMatrix(2, 1, Array(-1.0, 4.0)))
+    )
+    val base = mutable.HashMap[(Int, Int), Matrix](
+      (0, 0) -> new DenseMatrix(2, 2, Array(10.0, 20.0, 30.0, 40.0)),
+      (9, 9) -> new DenseMatrix(1, 1, Array(7.0)) // untouched base block with no matching product
+    )
+    val out = mutable.Map.empty[(Int, Int), Matrix]
+    BlockMatrixOps.computeGridTileProduct(left, right, Some(base), -1.0, (k, m) => out.put(k, m))
+    assert(out.contains((9, 9)) && out((9, 9))(0, 0) == 7.0)
+    // (0,0): base [10 30; 20 40] - [1 3; 2 4]*[2 1; 0 3] = [10 30; 20 40] - [2 10; 4 14] = [8 20; 16 26]
+    val c00 = out((0, 0))
+    assert(c00(0, 0) == 8.0 && c00(1, 0) == 16.0 && c00(0, 1) == 20.0 && c00(1, 1) == 26.0)
+    // (1,0): - [5 6]*[2 1; 0 3] = -[10 23]
+    val c10 = out((1, 0))
+    assert(c10(0, 0) == -10.0 && c10(0, 1) == -23.0)
+    // (1,1): - [5 6]*[-1; 4] = -19
+    val c11 = out((1, 1))
+    assert(c11(0, 0) == -19.0)
   }
 
   test("coordinate recursive inversion") {
@@ -1092,6 +1197,224 @@ class TestInverse extends AnyFunSuite {
     val result = matrix.iterativeInverse(config)
     assert(result.numRows() == matrix.numRows())
     assert(result.numCols() == matrix.numCols())
+  }
+
+  test("stallPatience stops a floor-bound iteration early (fewer jobs than maxIter)") {
+    // A singular diagonal matrix: the zero eigenvalue pins the residual at a
+    // fixed floor (its mode contributes exactly 1.0 to I - A·X forever), while
+    // the unit modes converge and underflow to exact zeros — so the metric
+    // stops strictly improving well before maxIter. With stallPatience>0 the
+    // run must stop early; with stallPatience=0 it burns all maxIter iterations.
+    import java.util.concurrent.atomic.AtomicInteger
+
+    val n = 64
+    val blockSize = 8
+    val diagBlocks = (0 until n by blockSize).map { i =>
+      val rows = math.min(blockSize, n - i)
+      val data = Array.tabulate(rows * rows) { idx =>
+        val r = idx % rows
+        val c = idx / rows
+        val global = i + r
+        if (r == c && global < n - 1) 1.0 else 0.0
+      }
+      ((i / blockSize, i / blockSize), new DenseMatrix(rows, rows, data))
+    }
+    val singular = new BlockMatrix(sc.parallelize(diagBlocks, numPartitions), blockSize, blockSize)
+
+    def jobsFor(stallPatience: Int): Int = {
+      val jobCount = new AtomicInteger(0)
+      val listener = new org.apache.spark.scheduler.SparkListener {
+        override def onJobStart(jobStart: org.apache.spark.scheduler.SparkListenerJobStart): Unit = {
+          jobCount.incrementAndGet()
+          ()
+        }
+      }
+      sc.addSparkListener(listener)
+      try {
+        val config = IterativeInverseConfig(
+          order = 2, maxIter = 30, tolerance = 1e-15, useCheckpoints = false,
+          midSplits = 1, convergenceCheckInterval = 1, stallPatience = stallPatience)
+        val inverse = singular.iterativeInverse(config)
+        inverse.toLocalMatrix()
+        jobCount.get()
+      } finally {
+        sc.removeSparkListener(listener)
+      }
+    }
+
+    val jobsStalled = jobsFor(stallPatience = 2)
+    val jobsFull = jobsFor(stallPatience = 0)
+    assert(jobsStalled < jobsFull,
+      s"stall stop should start fewer Spark jobs than running to maxIter " +
+        s"(stalled=$jobsStalled, full=$jobsFull)")
+  }
+
+  test("executor leaf inverse triggers fewer driver actions than driver leaf inverse") {
+    // A/B comparison of the leaf-inversion strategy. With driverLeafInverse=true
+    // the original behaviour is used: every recursion leaf calls localInverse()
+    // -> toLocalMatrix() -> blocks.collect(), i.e. one driver action per leaf.
+    // With driverLeafInverse=false (default) leaves are inverted on a single
+    // executor inside mapPartitions, so no per-leaf collect job is started.
+    //
+    // Both paths still share the mllib BlockMatrix.multiply calls (which
+    // internally collect block layouts via simulateMultiply), so the absolute
+    // job counts are non-zero in both cases; what matters is that the executor
+    // path starts strictly fewer Spark jobs than the driver path.
+    import java.util.concurrent.atomic.AtomicInteger
+
+    val n = 32
+    val blockSize = 2
+    val blocks = (for {
+      i <- 0 until n by blockSize
+      j <- 0 until n by blockSize
+      bi = i / blockSize
+      bj = j / blockSize
+    } yield {
+      val blockRows = math.min(blockSize, n - i)
+      val blockCols = math.min(blockSize, n - j)
+      val data = Array.tabulate(blockRows * blockCols) { idx =>
+        val row = idx % blockRows
+        val col = idx / blockRows
+        if (bi == bj && row == col) 12.0
+        else if (bi == bj) 0.2
+        else 0.01 * (1 + bi + bj + row + col)
+      }
+      ((bi, bj), new DenseMatrix(blockRows, blockCols, data))
+    }).toSeq
+
+    def buildMatrix(): BlockMatrix =
+      new BlockMatrix(sc.parallelize(blocks, numPartitions), blockSize, blockSize)
+
+    def countJobsDuringInverse(driverLeaf: Boolean): Int = {
+      val matrix = buildMatrix()
+      val jobCount = new AtomicInteger(0)
+      val listener = new org.apache.spark.scheduler.SparkListener {
+        override def onJobStart(jobStart: org.apache.spark.scheduler.SparkListenerJobStart): Unit = {
+          jobCount.incrementAndGet()
+          ()
+        }
+      }
+      sc.addSparkListener(listener)
+      try {
+        val config = RecursiveInverseConfig(
+          limit = 2,
+          midSplits = 1,
+          useCheckpoints = false,
+          minBlockSizeForPersistence = 1000000,
+          driverLeafInverse = driverLeaf
+        )
+        val inverse = matrix.inverse(config)
+        // Force materialization of the result so any lazily-folded leaf work is
+        // accounted for under the executor path as well (kept out of the count
+        // comparison by capturing the count right after inverse() returns).
+        val jobsAfterInverse = jobCount.get()
+        // Touch the result to make sure both paths actually computed it.
+        val local = inverse.toLocalMatrix()
+        assert(local.numRows == n && local.numCols == n)
+        jobsAfterInverse
+      } finally {
+        sc.removeSparkListener(listener)
+      }
+    }
+
+    val jobsDriver = countJobsDuringInverse(driverLeaf = true)
+    val jobsExecutor = countJobsDuringInverse(driverLeaf = false)
+    info(s"driverLeafInverse=true  -> $jobsDriver Spark jobs during inverse()")
+    info(s"driverLeafInverse=false -> $jobsExecutor Spark jobs during inverse()")
+    assert(jobsExecutor < jobsDriver,
+      s"Executor leaf inverse should start fewer jobs than driver leaf inverse, " +
+        s"got executor=$jobsExecutor vs driver=$jobsDriver")
+    // Correctness sanity on the executor path result.
+    val matrix = buildMatrix()
+    val inverse = matrix.inverse(RecursiveInverseConfig(
+      limit = 2, midSplits = 1, useCheckpoints = false,
+      minBlockSizeForPersistence = 1000000, driverLeafInverse = false))
+    val product = matrix.multiply(inverse, 1)
+    assert(testMatrixSimilarity(product.toLocalMatrix(), identityBlockMatrix(n).toLocalMatrix(), 1e-6))
+  }
+
+  test("invertLeavesBatched inverts each leaf correctly") {
+    val leafSize = 4
+    val blockSize = 2
+    def leafMatrix(seed: Double): BlockMatrix = {
+      val n = leafSize
+      val blocks = (for {
+        i <- 0 until n by blockSize
+        j <- 0 until n by blockSize
+        bi = i / blockSize
+        bj = j / blockSize
+      } yield {
+        val br = math.min(blockSize, n - i)
+        val bc = math.min(blockSize, n - j)
+        val data = Array.tabulate(br * bc) { idx =>
+          val r = idx % br
+          val c = idx / br
+          if (bi == bj && r == c) seed + 2.0
+          else 0.1
+        }
+        ((bi, bj), new DenseMatrix(br, bc, data))
+      }).toSeq
+      new BlockMatrix(sc.parallelize(blocks, 2), blockSize, blockSize)
+    }
+
+    val leaves = Seq(leafMatrix(1.0), leafMatrix(2.0), leafMatrix(3.0))
+    val expected = leaves.map { leaf =>
+      new BlockMatrixOps(leaf).localInverseOnExecutor().toLocalMatrix()
+    }
+
+    val batchedRdd = BlockMatrixOps.invertLeavesBatched(leaves)
+    val batched = leaves.zipWithIndex.map { case (leaf, id) =>
+      val blocks = batchedRdd.filter { case ((lid, _, _), _) => lid == id }
+        .map { case ((_, i, j), b) => ((i, j), b) }
+      new BlockMatrix(blocks, leaf.rowsPerBlock, leaf.colsPerBlock, leaf.numRows(), leaf.numCols()).toLocalMatrix()
+    }
+
+    expected.zip(batched).zipWithIndex.foreach { case ((exp, got), idx) =>
+      assert(testMatrixSimilarity(exp, got, 1e-12), s"batched leaf $idx differs")
+    }
+  }
+
+  test("invertMany inverts each matrix, preserves order, and yields A*A^-1 ~ I") {
+    val blockSize = 2
+    def matrix(n: Int, seed: Double): BlockMatrix = {
+      val blocks = (for {
+        i <- 0 until n by blockSize
+        j <- 0 until n by blockSize
+        bi = i / blockSize
+        bj = j / blockSize
+      } yield {
+        val br = math.min(blockSize, n - i)
+        val bc = math.min(blockSize, n - j)
+        val data = Array.tabulate(br * bc) { idx =>
+          val r = idx % br
+          val c = idx / br
+          if (bi == bj && r == c) seed + 2.0
+          else 0.1
+        }
+        ((bi, bj), new DenseMatrix(br, bc, data))
+      }).toSeq
+      new BlockMatrix(sc.parallelize(blocks, 2), blockSize, blockSize)
+    }
+
+    // Different dimensions per matrix, shared block sizing.
+    val matrices = Seq(matrix(4, 1.0), matrix(6, 2.0), matrix(8, 3.0))
+    val expected = matrices.map(m => new BlockMatrixOps(m).localInverseOnExecutor().toLocalMatrix())
+
+    val inverses = invertMany(matrices)
+    assert(inverses.length == matrices.length)
+
+    expected.zip(inverses).zipWithIndex.foreach { case ((exp, inv), idx) =>
+      assert(testMatrixSimilarity(exp, inv.toLocalMatrix(), 1e-12),
+        s"invertMany result $idx differs from localInverseOnExecutor")
+      val prod = matrices(idx).multiply(inv, 1).toLocalMatrix()
+      val n = matrices(idx).numRows().toInt
+      assert(testMatrixSimilarity(prod, identityBlockMatrix(n).toLocalMatrix(), 1e-6),
+        s"invertMany product $idx is not identity")
+    }
+  }
+
+  test("invertMany rejects empty input") {
+    assertThrows[IllegalArgumentException] { invertMany(Seq.empty[BlockMatrix]) }
   }
 
 }

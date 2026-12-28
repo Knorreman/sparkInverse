@@ -140,6 +140,10 @@ Additional distributed arithmetic helpers for `CoordinateMatrix`:
 - `unionCoalesceThreshold`: no-shuffle coalesce trigger threshold
 - `minBlockSizeForPersistence`: skip persistence for tiny intermediates
 - `regularizationLambda`: Tikhonov regularization parameter for pseudo-inverse (default `0.0`)
+- `multiplyStrategy`: with `Auto`, recursive subproblems up to 2,048 rows run in
+  one executor task and still use `limit` to size the leaves. An explicit
+  multiplication strategy, `driverLeafInverse`, or `targetOutputPartitions`
+  selects distributed recursion.
 
 ### IterativeInverseConfig
 
@@ -154,6 +158,7 @@ Additional distributed arithmetic helpers for `CoordinateMatrix`:
 | `persistLevel`             | `StorageLevel`  | `MEMORY_AND_DISK_SER` | Storage level for intermediates                   |
 | `alphaStrategy`            | `AlphaStrategy` | `Frobenius`           | Initial scaling α computation                     |
 | `convergenceCheckInterval` | `Int`           | `1`                   | Check `‖I - AX‖_F / n` every N iterations         |
+| `stallPatience`            | `Int`           | `3`                   | Stop after N consecutive checks with no improvement (0 = never stop) |
 | `adaptiveOrder`            | `Boolean`       | `false`               | Reduce hyperpower order as residual shrinks       |
 | `adaptiveOrderFallback`    | `Double`        | `0.3`                 | Switch to order 2 when `‖R‖_F/√n` below threshold |
 
@@ -302,6 +307,17 @@ The benchmark apps force Spark execution before recording timings. Large matrix 
 
 ```bash
 sbt core/test
+```
+
+### JVM requirements for tests
+
+The test suite shares a JVM with Hadoop, whose security stack uses
+`javax.security.auth.Subject.getSubject` — removed from active JDK support
+after Java 21 (`UnsupportedOperationException: getSubject` during
+`setCheckpointDir` on Java 23+). Run tests on Java 21 or earlier:
+
+```bash
+sbt -java-home <path-to-jdk-21> core/test
 ```
 
 ## Requirements
