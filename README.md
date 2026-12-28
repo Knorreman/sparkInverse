@@ -140,6 +140,10 @@ Additional distributed arithmetic helpers for `CoordinateMatrix`:
 - `unionCoalesceThreshold`: no-shuffle coalesce trigger threshold
 - `minBlockSizeForPersistence`: skip persistence for tiny intermediates
 - `regularizationLambda`: Tikhonov regularization parameter for pseudo-inverse (default `0.0`)
+- `multiplyStrategy`: with `Auto`, recursive subproblems up to 2,048 rows run in
+  one executor task and still use `limit` to size the leaves. An explicit
+  multiplication strategy, `driverLeafInverse`, or `targetOutputPartitions`
+  selects distributed recursion.
 
 ### IterativeInverseConfig
 

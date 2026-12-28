@@ -6,7 +6,7 @@ import org.apache.spark.mllib.linalg.distributed.{BlockMatrix, CoordinateMatrix,
 import org.apache.spark.storage.StorageLevel
 import org.apache.spark.{SparkConf, SparkContext}
 import org.scalatest.funsuite.AnyFunSuite
-import sparkinverse.api.{AlphaStrategy, IterativeInverseConfig, PseudoInverseSide, RecursiveInverseConfig}
+import sparkinverse.api.{AlphaStrategy, IterativeInverseConfig, MultiplyStrategy, PseudoInverseSide, RecursiveInverseConfig}
 import sparkinverse.block.BlockMatrixOps
 import sparkinverse.core.MatrixInternals
 import sparkinverse.coordinate.CoordinateMatrixOps
@@ -744,7 +744,8 @@ class TestInverse extends AnyFunSuite {
       limit = 2,
       midSplits = 2,
       useCheckpoints = false,
-      minBlockSizeForPersistence = 0
+      minBlockSizeForPersistence = 0,
+      multiplyStrategy = MultiplyStrategy.Grid
     )
 
     val inverse = matrix.inverse(config)
@@ -752,6 +753,110 @@ class TestInverse extends AnyFunSuite {
 
     val product = matrix.multiply(inverse, 2)
     assert(testMatrixSimilarity(product.toLocalMatrix(), identityBlockMatrix(n).toLocalMatrix(), 1e-6))
+  }
+
+  test("executor recursion handles missing blocks, different block storage, and a partial edge") {
+    val n = 13
+    val blockSize = 3
+    val dense = recursiveTestBlockMatrix(n, blockSize)
+    val blocks = dense.blocks
+      .filter { case (index, _) => index != (0, 4) }
+      .map {
+        case (index @ (4, 0), block) =>
+          val transposed = new DenseMatrix(block.numRows, block.numCols, block.transpose.toArray, isTransposed = true)
+          (index, transposed: Matrix)
+        case (index @ (2, 1), block: DenseMatrix) => (index, block.toSparse: Matrix)
+        case entry => entry
+      }
+    val input = new BlockMatrix(blocks, blockSize, blockSize, n, n)
+    val expected = breezeToDenseMatrix(BINV(denseMatrixToBreeze(input)))
+    val inverse = input.inverse(RecursiveInverseConfig(limit = 3, useCheckpoints = true))
+    try {
+      assert(inverse.blocks.getNumPartitions == 1)
+      assert(inverse.blocks.isCheckpointed)
+      assert(inverse.rowsPerBlock == blockSize && inverse.colsPerBlock == blockSize)
+      assert(testMatrixSimilarity(inverse.toLocalMatrix(), expected, 1e-12))
+    } finally {
+      inverse.blocks.unpersist(true)
+    }
+  }
+
+  test("fused Grid recursion handles odd grids, missing blocks, mixed storage, and keeps partition count steady") {
+    val n = 13
+    val blockSize = 3
+    val dense = recursiveTestBlockMatrix(n, blockSize)
+    val blocks = dense.blocks
+      .filter { case (index, _) => index != (0, 4) && index != (3, 1) }
+      .map {
+        case (index @ (4, 0), block) =>
+          val transposed = new DenseMatrix(block.numRows, block.numCols, block.transpose.toArray, isTransposed = true)
+          (index, transposed: Matrix)
+        case (index @ (2, 1), block: DenseMatrix) => (index, block.toSparse: Matrix)
+        case entry => entry
+      }
+      .repartition(numPartitions)
+      .persist(StorageLevel.MEMORY_ONLY)
+    val input = new BlockMatrix(blocks, blockSize, blockSize, n, n)
+    val expected = breezeToDenseMatrix(BINV(denseMatrixToBreeze(input)))
+    val config = RecursiveInverseConfig(
+      limit = 3,
+      midSplits = 1,
+      useCheckpoints = true,
+      minBlockSizeForPersistence = 0,
+      multiplyStrategy = MultiplyStrategy.Grid
+    )
+    val inverse = input.inverse(config)
+    try {
+      assert(inverse.blocks.isCheckpointed)
+      assert(inverse.rowsPerBlock == blockSize && inverse.colsPerBlock == blockSize)
+      assert(inverse.blocks.getNumPartitions <= math.max(numPartitions, numPartitions + config.unionCoalesceThreshold))
+      assert(testMatrixSimilarity(inverse.toLocalMatrix(), expected, 1e-11))
+    } finally {
+      inverse.blocks.unpersist(true)
+      blocks.unpersist(true)
+    }
+  }
+
+  test("GridPartitioner2 equality recognizes identical tilings for co-partitioning") {
+    val gp1 = BlockMatrixOps.GridPartitioner2(8, 8, 4)
+    val gp2 = BlockMatrixOps.GridPartitioner2(8, 8, 4)
+    val gp3 = BlockMatrixOps.GridPartitioner2(8, 8, 16)
+    assert(gp1 == gp2)
+    assert(gp1.hashCode() == gp2.hashCode())
+    assert(gp1 != gp3)
+    val r1 = sc.parallelize(Seq(((0, 0), new DenseMatrix(1, 1, Array(1.0)): Matrix))).partitionBy(gp1)
+    val r2 = sc.parallelize(Seq(((0, 0), new DenseMatrix(1, 1, Array(2.0)): Matrix))).partitionBy(gp2)
+    val r3 = sc.parallelize(Seq(((0, 0), new DenseMatrix(1, 1, Array(3.0)): Matrix))).partitionBy(gp3)
+    assert(BlockMatrixOps.coPartitioned(r1, r2))
+    assert(!BlockMatrixOps.coPartitioned(r1, r3))
+  }
+
+  test("computeGridTileProduct handles base matrix scaling, missing products, and partial edges") {
+    import scala.collection.mutable
+    val left = mutable.HashMap(
+      0 -> mutable.HashMap(0 -> new DenseMatrix(2, 2, Array(1.0, 2.0, 3.0, 4.0))),
+      1 -> mutable.HashMap(0 -> new DenseMatrix(1, 2, Array(5.0, 6.0)))
+    )
+    val right = mutable.HashMap(
+      0 -> mutable.HashMap(0 -> new DenseMatrix(2, 2, Array(2.0, 0.0, 1.0, 3.0))),
+      1 -> mutable.HashMap(0 -> new DenseMatrix(2, 1, Array(-1.0, 4.0)))
+    )
+    val base = mutable.HashMap[(Int, Int), Matrix](
+      (0, 0) -> new DenseMatrix(2, 2, Array(10.0, 20.0, 30.0, 40.0)),
+      (9, 9) -> new DenseMatrix(1, 1, Array(7.0)) // untouched base block with no matching product
+    )
+    val out = mutable.Map.empty[(Int, Int), Matrix]
+    BlockMatrixOps.computeGridTileProduct(left, right, Some(base), -1.0, (k, m) => out.put(k, m))
+    assert(out.contains((9, 9)) && out((9, 9))(0, 0) == 7.0)
+    // (0,0): base [10 30; 20 40] - [1 3; 2 4]*[2 1; 0 3] = [10 30; 20 40] - [2 10; 4 14] = [8 20; 16 26]
+    val c00 = out((0, 0))
+    assert(c00(0, 0) == 8.0 && c00(1, 0) == 16.0 && c00(0, 1) == 20.0 && c00(1, 1) == 26.0)
+    // (1,0): - [5 6]*[2 1; 0 3] = -[10 23]
+    val c10 = out((1, 0))
+    assert(c10(0, 0) == -10.0 && c10(0, 1) == -23.0)
+    // (1,1): - [5 6]*[-1; 4] = -19
+    val c11 = out((1, 1))
+    assert(c11(0, 0) == -19.0)
   }
 
   test("coordinate recursive inversion") {

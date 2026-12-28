@@ -20,6 +20,9 @@ private[sparkinverse] object BlockMatrixOps {
     */
   val MaxDriverFactoredSize: Int = 8192
 
+  // At this size the gathered matrix is 32 MiB and the two largest Schur products total 16 MiB.
+  val MaxLocalRecursiveSize: Int = 2048
+
   /** Upper bound on Grid-multiply mid-dimension splits (audit #15): each extra
     * split multiplies Grid's band replication volume; beyond a small bound it
     * only adds shuffle bytes without useful parallelism.
@@ -258,10 +261,10 @@ private[sparkinverse] object BlockMatrixOps {
         }
         if (minPivot <= 1e-12) throw singularLeafError(n)
 
-        // Workspace query, then invert from the factors in place.
+        // Use the recommended workspace so dgetri can use its blocked kernel.
         val workQuery = new Array[Double](1)
         lapack.dgetri(n, a, n, ipiv, workQuery, -1, info)
-        val lwork = math.max(n, math.min(workQuery(0).toInt, 8 * n))
+        val lwork = math.max(n, workQuery(0).toInt)
         val work = new Array[Double](lwork)
         lapack.dgetri(n, a, n, ipiv, work, lwork, info)
         if (info.`val` != 0) {
@@ -341,6 +344,49 @@ private[sparkinverse] object BlockMatrixOps {
   private lazy val denseBlas: Option[dev.ludovic.netlib.blas.BLAS] =
     try Some(dev.ludovic.netlib.blas.BLAS.getInstance())
     catch { case _: Throwable => None }
+
+  private def invertDenseRecursive(a: Array[Double], n: Int, blockSize: Int, limit: Int): Unit = {
+    val blas = dev.ludovic.netlib.blas.BLAS.getInstance()
+
+    def invert(offset: Int, size: Int): Unit = {
+      val blocks = 1 + (size - 1) / blockSize
+      if (size <= limit || blocks == 1) {
+        val leaf = new Array[Double](size * size)
+        var col = 0
+        while (col < size) {
+          System.arraycopy(a, offset + col * n, leaf, col * size, size)
+          col += 1
+        }
+        val inverse = invertDense(leaf, size)
+        col = 0
+        while (col < size) {
+          System.arraycopy(inverse, col * size, a, offset + col * n, size)
+          col += 1
+        }
+      } else {
+        val left = ((blocks + 1) / 2) * blockSize
+        val right = size - left
+        val f = offset + left * n
+        val g = offset + left
+        val h = f + left
+        invert(offset, left)
+        val eInvF = new Array[Double](left * right)
+        val geInv = new Array[Double](right * left)
+        blas.dgemm("N", "N", left, right, left, 1.0, a, offset, n, a, f, n, 0.0, eInvF, 0, left)
+        blas.dgemm("N", "N", right, left, left, 1.0, a, g, n, a, offset, n, 0.0, geInv, 0, right)
+
+        // H becomes the Schur complement and then its inverse.
+        blas.dgemm("N", "N", right, right, left, -1.0, a, g, n, eInvF, 0, left, 1.0, a, h, n)
+        invert(h, right)
+        blas.dgemm("N", "N", left, right, right, -1.0, eInvF, 0, left, a, h, n, 0.0, a, f, n)
+        blas.dgemm("N", "N", right, left, right, -1.0, a, h, n, geInv, 0, right, 0.0, a, g, n)
+        // F already contains the minus sign from the upper-right inverse block.
+        blas.dgemm("N", "N", left, left, right, -1.0, a, f, n, geInv, 0, right, 1.0, a, offset, n)
+      }
+    }
+
+    invert(0, n)
+  }
 
   /** Densify a block into a non-transposed column-major DenseMatrix (identity
     * for blocks that already are). Used to feed raw dgemm.
@@ -422,11 +468,7 @@ private[sparkinverse] object BlockMatrixOps {
         val blockData = new Array[Double](blockRows * blockCols)
         var jj = 0
         while (jj < blockCols) {
-          var ii = 0
-          while (ii < blockRows) {
-            blockData(ii + jj * blockRows) = inv((rStart + ii) + (cStart + jj) * n)
-            ii += 1
-          }
+          System.arraycopy(inv, rStart + (cStart + jj) * n, blockData, jj * blockRows, blockRows)
           jj += 1
         }
         ((bi, bj), new DenseMatrix(blockRows, blockCols, blockData).asInstanceOf[Matrix])
@@ -452,6 +494,19 @@ private[sparkinverse] object BlockMatrixOps {
       case (i: Int, j: Int)  => (i / rowsPerPart) * colPartitions + (j / colsPerPart)
       case _                 => throw new IllegalArgumentException(s"Unsupported key $key")
     }
+    override def equals(other: Any): Boolean = other match {
+      case gp: GridPartitioner2 =>
+        rows == gp.rows && cols == gp.cols &&
+          rowsPerPart == gp.rowsPerPart && colsPerPart == gp.colsPerPart
+      case _ => false
+    }
+    override def hashCode(): Int = {
+      var h = rows
+      h = 31 * h + cols
+      h = 31 * h + rowsPerPart
+      h = 31 * h + colsPerPart
+      h
+    }
   }
 
   object GridPartitioner2 {
@@ -470,11 +525,350 @@ private[sparkinverse] object BlockMatrixOps {
     }
   }
 
-  /** Carrier for a block routed to a grid partition in `multiplyGridPartitioned`.
-    * `idxA`/`idxB` carry the indices that matter per role: left (i, j) ->
-    * (idxA=i, idxB=j); right (j, k) -> (idxA=k, idxB=j).
+  private[block] val RoleLeft: Byte = 0
+  private[block] val RoleRight: Byte = 1
+  private[block] val RoleBase: Byte = 2
+  private[block] val RoleRight2: Byte = 3
+  private[block] val RoleBase2: Byte = 4
+  private[block] val RoleLeft2: Byte = 5
+  private[block] val RoleBoth12: Byte = 6
+
+  private[block] val MaxTileOutputDoubles: Long = 4L * 1024L * 1024L
+  private[block] val MaxTileSlabDoubles: Long = 2L * 1024L * 1024L
+  private[block] val MaxPackedBlockDim: Int = 48
+  private[block] val MinDenseTileFill: Double = 0.5
+  private[block] val MaxGridPerPartBytes: Long = 128L * 1024L * 1024L
+
+  /** Carrier for a block routed to a grid partition in `multiplyGridPartitioned`
+    * and the fused Schur-complement grid stages.
+    * `idxA`/`idxB` carry the indices that matter per role:
+    *   - left (i, j) -> (idxA=i, idxB=j)
+    *   - right (j, k) -> (idxA=k, idxB=j)
+    *   - base (i, k) -> (idxA=i, idxB=k)
+    *   - RoleBoth12 (a, b) for S^-1 -> (idxA=a, idxB=b)
     */
-  final case class GridTaggedBlock(isLeft: Boolean, idxA: Int, idxB: Int, block: Matrix)
+  final case class GridTaggedBlock(role: Byte, idxA: Int, idxB: Int, block: Matrix)
+
+  private def copyBlockIntoTile(
+      m: Matrix,
+      dst: Array[Double],
+      ld: Int,
+      rowOff: Int,
+      colOff: Int,
+      rows: Int,
+      cols: Int): Unit = {
+    val src = m match {
+      case d: DenseMatrix if !d.isTransposed => d.values
+      case other => other.toArray
+    }
+    var c = 0
+    while (c < cols) {
+      System.arraycopy(src, c * rows, dst, (colOff + c) * ld + rowOff, rows)
+      c += 1
+    }
+  }
+
+  private def scaleBlockIntoNew(m: Matrix, scale: Double): Matrix = {
+    if (scale == 1.0) m else MatrixInternals.scaleDenseCopy(m, scale)
+  }
+
+  /** Compute `base + productScale * (left * right)` for one grid tile.
+    * Uses packed super-block `dgemm` with bounded K-slabs when the tile is
+    * dense enough and dimensions are uniform per row/col/inner index; falls
+    * back to per-block `gemmAccumulate` otherwise. Mutates `baseByIK` (removes
+    * consumed keys) so any leftover base blocks are emitted unchanged.
+    */
+  private[sparkinverse] def computeGridTileProduct(
+      leftByI: mutable.HashMap[Int, mutable.HashMap[Int, DenseMatrix]],
+      rightByK: mutable.HashMap[Int, mutable.HashMap[Int, DenseMatrix]],
+      baseByIK: Option[mutable.HashMap[(Int, Int), Matrix]],
+      productScale: Double,
+      emit: ((Int, Int), Matrix) => Unit): Unit = {
+
+    val tryPacked = denseBlas.isDefined && leftByI.nonEmpty && rightByK.nonEmpty
+    var packedSucceeded = false
+
+    if (tryPacked) {
+      val rowIndices = leftByI.keys.toArray
+      java.util.Arrays.sort(rowIndices)
+      val colIndices = rightByK.keys.toArray
+      java.util.Arrays.sort(colIndices)
+
+      val leftJs = new mutable.HashSet[Int]()
+      var ri = 0
+      while (ri < rowIndices.length) {
+        val iter = leftByI(rowIndices(ri)).keysIterator
+        while (iter.hasNext) leftJs.add(iter.next())
+        ri += 1
+      }
+      val commonJList = new ArrayBuffer[Int](leftJs.size)
+      val seenJ = new mutable.HashSet[Int]()
+      var ci = 0
+      while (ci < colIndices.length) {
+        val iter = rightByK(colIndices(ci)).keysIterator
+        while (iter.hasNext) {
+          val j = iter.next()
+          if (leftJs.contains(j) && seenJ.add(j)) {
+            commonJList += j
+          }
+        }
+        ci += 1
+      }
+
+      if (commonJList.nonEmpty) {
+        val commonJs = commonJList.toArray
+        java.util.Arrays.sort(commonJs)
+        val numR = rowIndices.length
+        val numC = colIndices.length
+        val numK = commonJs.length
+        val jPos = new mutable.HashMap[Int, Int](numK * 2, 0.75)
+        var ji = 0
+        while (ji < numK) {
+          jPos.put(commonJs(ji), ji)
+          ji += 1
+        }
+
+        val rowHeights = new Array[Int](numR)
+        val colWidths = new Array[Int](numC)
+        val kDims = new Array[Int](numK)
+        var valid = true
+        var presentLeft = 0L
+        var presentRight = 0L
+
+        ri = 0
+        while (ri < numR && valid) {
+          val rowMap = leftByI(rowIndices(ri))
+          var rH = -1
+          val iter = rowMap.iterator
+          while (iter.hasNext && valid) {
+            val (j, dm) = iter.next()
+            val pos = jPos.getOrElse(j, -1)
+            if (pos >= 0) {
+              presentLeft += 1L
+              if (rH < 0) rH = dm.numRows
+              else if (rH != dm.numRows) valid = false
+              val kd = kDims(pos)
+              if (kd == 0) kDims(pos) = dm.numCols
+              else if (kd != dm.numCols) valid = false
+            }
+          }
+          if (rH > 0) rowHeights(ri) = rH else valid = false
+          ri += 1
+        }
+
+        ci = 0
+        while (ci < numC && valid) {
+          val colMap = rightByK(colIndices(ci))
+          var cW = -1
+          val iter = colMap.iterator
+          while (iter.hasNext && valid) {
+            val (j, dm) = iter.next()
+            val pos = jPos.getOrElse(j, -1)
+            if (pos >= 0) {
+              presentRight += 1L
+              if (cW < 0) cW = dm.numCols
+              else if (cW != dm.numCols) valid = false
+              val kd = kDims(pos)
+              if (kd == 0) kDims(pos) = dm.numRows
+              else if (kd != dm.numRows) valid = false
+            }
+          }
+          if (cW > 0) colWidths(ci) = cW else valid = false
+          ci += 1
+        }
+
+        val totalPossible = numR.toLong * numK + numK.toLong * numC
+        val fill = if (totalPossible > 0L) (presentLeft + presentRight).toDouble / totalPossible else 0.0
+        // Packing into a super-block beats direct per-block JNIBLAS dgemm only
+        // for small blocks (<= 48); at 64x64+ direct dgemm avoids copy/GC overhead.
+        val avgRowH = if (numR > 0) rowHeights.sum.toDouble / numR else Double.MaxValue
+        val avgColW = if (numC > 0) colWidths.sum.toDouble / numC else Double.MaxValue
+        val avgKDim = if (numK > 0) kDims.sum.toDouble / numK else Double.MaxValue
+        val smallBlocks = avgRowH <= MaxPackedBlockDim && avgColW <= MaxPackedBlockDim && avgKDim <= MaxPackedBlockDim
+        if (valid && smallBlocks && fill >= MinDenseTileFill) {
+          val rowOffsets = new Array[Int](numR)
+          val colOffsets = new Array[Int](numC)
+          var totalRows = 0L
+          var totalCols = 0L
+          ri = 0
+          while (ri < numR) {
+            rowOffsets(ri) = totalRows.toInt
+            totalRows += rowHeights(ri)
+            ri += 1
+          }
+          ci = 0
+          while (ci < numC) {
+            colOffsets(ci) = totalCols.toInt
+            totalCols += colWidths(ci)
+            ci += 1
+          }
+
+          val maxSingleK = {
+            var mk = 0
+            ji = 0
+            while (ji < numK) { if (kDims(ji) > mk) mk = kDims(ji); ji += 1 }
+            mk.toLong
+          }
+          if (totalRows * totalCols <= MaxTileOutputDoubles &&
+              totalRows * maxSingleK <= MaxTileSlabDoubles &&
+              maxSingleK * totalCols <= MaxTileSlabDoubles) {
+            val aRows = totalRows.toInt
+            val bCols = totalCols.toInt
+            val cBuf = new Array[Double](aRows * bCols)
+
+            var hasAnyBase = false
+            baseByIK.foreach { baseMap =>
+              ri = 0
+              while (ri < numR) {
+                val i = rowIndices(ri)
+                val rOff = rowOffsets(ri)
+                val rH = rowHeights(ri)
+                ci = 0
+                while (ci < numC) {
+                  val k = colIndices(ci)
+                  baseMap.get((i, k)) match {
+                    case Some(bm) if bm.numRows == rH && bm.numCols == colWidths(ci) =>
+                      baseMap.remove((i, k))
+                      copyBlockIntoTile(bm, cBuf, aRows, rOff, colOffsets(ci), rH, colWidths(ci))
+                      hasAnyBase = true
+                    case _ =>
+                  }
+                  ci += 1
+                }
+                ri += 1
+              }
+            }
+
+            val blas = denseBlas.get
+            val fullyDense = presentLeft == numR.toLong * numK && presentRight == numK.toLong * numC
+            var aBuf: Array[Double] = null
+            var bBuf: Array[Double] = null
+            var kStart = 0
+            while (kStart < numK) {
+              var kEnd = kStart
+              var slabK = 0L
+              var stopSlab = false
+              while (kEnd < numK && !stopSlab) {
+                val nextK = slabK + kDims(kEnd)
+                if (kEnd > kStart &&
+                    (totalRows * nextK > MaxTileSlabDoubles || nextK * totalCols > MaxTileSlabDoubles)) {
+                  stopSlab = true
+                } else {
+                  slabK = nextK
+                  kEnd += 1
+                }
+              }
+              val slabKInt = slabK.toInt
+              val aNeed = aRows * slabKInt
+              val bNeed = slabKInt * bCols
+              if (aBuf == null || aBuf.length < aNeed) aBuf = new Array[Double](aNeed)
+              else if (!fullyDense) java.util.Arrays.fill(aBuf, 0, aNeed, 0.0)
+              if (bBuf == null || bBuf.length < bNeed) bBuf = new Array[Double](bNeed)
+              else if (!fullyDense) java.util.Arrays.fill(bBuf, 0, bNeed, 0.0)
+
+              var localKOff = 0
+              ji = kStart
+              while (ji < kEnd) {
+                val j = commonJs(ji)
+                val kd = kDims(ji)
+                ri = 0
+                while (ri < numR) {
+                  leftByI(rowIndices(ri)).get(j) match {
+                    case Some(dm) =>
+                      copyBlockIntoTile(dm, aBuf, aRows, rowOffsets(ri), localKOff, rowHeights(ri), kd)
+                    case None =>
+                  }
+                  ri += 1
+                }
+                ci = 0
+                while (ci < numC) {
+                  rightByK(colIndices(ci)).get(j) match {
+                    case Some(dm) =>
+                      copyBlockIntoTile(dm, bBuf, slabKInt, localKOff, colOffsets(ci), kd, colWidths(ci))
+                    case None =>
+                  }
+                  ci += 1
+                }
+                localKOff += kd
+                ji += 1
+              }
+
+              val beta = if (kStart == 0 && !hasAnyBase) 0.0 else 1.0
+              blas.dgemm("N", "N", aRows, bCols, slabKInt, productScale,
+                aBuf, 0, aRows, bBuf, 0, slabKInt, beta, cBuf, 0, aRows)
+              kStart = kEnd
+            }
+
+            ri = 0
+            while (ri < numR) {
+              val i = rowIndices(ri)
+              val rOff = rowOffsets(ri)
+              val rH = rowHeights(ri)
+              ci = 0
+              while (ci < numC) {
+                val k = colIndices(ci)
+                val cOff = colOffsets(ci)
+                val cW = colWidths(ci)
+                val out = new Array[Double](rH * cW)
+                var c = 0
+                while (c < cW) {
+                  System.arraycopy(cBuf, (cOff + c) * aRows + rOff, out, c * rH, rH)
+                  c += 1
+                }
+                emit((i, k), new DenseMatrix(rH, cW, out).asInstanceOf[Matrix])
+                ci += 1
+              }
+              ri += 1
+            }
+            packedSucceeded = true
+          }
+        }
+      }
+    }
+
+    if (!packedSucceeded) {
+      val useGemm = denseBlas.isDefined
+      val lIter = leftByI.iterator
+      while (lIter.hasNext) {
+        val (i, aRow) = lIter.next()
+        val rIter = rightByK.iterator
+        while (rIter.hasNext) {
+          val (k, bCol) = rIter.next()
+          var acc: DenseMatrix = null
+          val aIter = aRow.iterator
+          while (aIter.hasNext) {
+            val (j, a) = aIter.next()
+            bCol.get(j) match {
+              case Some(b) =>
+                if (acc == null) {
+                  acc = densified(multiplyBlocks(a, b))
+                } else if (useGemm) {
+                  gemmAccumulate(a, b, acc)
+                } else {
+                  acc = densified(addBlocks(acc, multiplyBlocks(a, b)))
+                }
+              case None =>
+            }
+          }
+          val baseOpt = baseByIK.flatMap(_.remove((i, k)))
+          (baseOpt, acc) match {
+            case (Some(bm), null) => emit((i, k), bm)
+            case (Some(bm), prod) => emit((i, k), combineScaled(bm, prod, 1.0, productScale))
+            case (None, null) => // missing product and missing base
+            case (None, prod) => emit((i, k), scaleBlockIntoNew(prod, productScale))
+          }
+        }
+      }
+    }
+
+    baseByIK.foreach { baseMap =>
+      val iter = baseMap.iterator
+      while (iter.hasNext) {
+        val (ik, bm) = iter.next()
+        emit(ik, bm)
+      }
+    }
+  }
 
   /** Invert many small leaf BlockMatrices in a single executor-side job.
     *
@@ -626,11 +1020,10 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
     val colsPerBlock = matrix.colsPerBlock
     val blocks = matrix.blocks
 
-    if (materializeSharedSplit) {
-      // Compute quadrant classification once, cache it, then derive E/F/G/H as
-      // lazy filters from the shared cached parent. The cached RDD is not
-      // unpersisted here: the quadrant RDDs remain lazy and are consumed later
-      // by inverseInternal, which materializes the final output before cleanup.
+    if (materializeSharedSplit && blocks.getStorageLevel == StorageLevel.NONE) {
+      // Compute quadrant classification once, cache it (lazily — populated by
+      // the first downstream action with no separate count() barrier), then
+      // derive E/F/G/H as narrow filters from the shared cached parent.
       val tagged: RDD[((Int, Int), ((Int, Int), Matrix))] = blocks.map { case ((i, j), block) =>
         val qi = if (i < m) 0 else 1
         val qj = if (j < m) 0 else 1
@@ -639,7 +1032,6 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
         ((qi, qj), ((ni, nj), block))
       }
       tagged.persist(iterativeStorageLevel)
-      tagged.count()
       cachedRDDs.addOne(tagged)
 
       def quadrant(qi: Int, qj: Int): RDD[((Int, Int), Matrix)] =
@@ -698,11 +1090,11 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
         else
           new BlockMatrixOps(partition).localInverseOnExecutor()
       }
-    // Audit #12: honor config.minBlockSizeForPersistence (the old 2-arg
-    // overload hardcoded a 1e6-element threshold) so the tracked leaf is
-    // persisted under the caller's knob, and always track child outputs so
-    // inverseInternal's finally can release them.
-    persistAndTrack(withName(inv, name), config.useCheckpoints, shouldPersist(inv, config.minBlockSizeForPersistence))
+    // Keep intermediates persisted for reuse within this level, but checkpoint
+    // only the recursion-level output (`bm`) so we do not trigger extra
+    // checkpoint jobs/disk writes for transient products (child recursive
+    // inverses already checkpoint their own outputs when useCheckpoints=true).
+    persistAndTrack(withName(inv, name), useCheckpoints = false, shouldPersist(inv, config.minBlockSizeForPersistence))
   }
 
   def svdInverse(): BlockMatrix = {
@@ -823,7 +1215,9 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
     * whole recursion builds a single DAG and materializes via at most one final
     * action, instead of one driver action per leaf.
     */
-  private[sparkinverse] def localInverseOnExecutor(): BlockMatrix = {
+  private[sparkinverse] def localInverseOnExecutor(): BlockMatrix = invertOnExecutor(None)
+
+  private def invertOnExecutor(recursiveLimit: Option[Int]): BlockMatrix = {
     val rowsPerBlock = matrix.rowsPerBlock
     val colsPerBlock = matrix.colsPerBlock
     val nRows = matrix.numRows()
@@ -846,10 +1240,14 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
     val rpbCapture = rowsPerBlock
     val cpbCapture = colsPerBlock
     val invertedBlocks = singlePartition.mapPartitions { iter =>
-      val collected = iter.toArray
       val full = new Array[Double](nCapture * nCapture)
-      BlockMatrixOps.scatterBlocksToColumnMajor(collected.iterator, full, nCapture, rpbCapture, cpbCapture)
-      val inv = BlockMatrixOps.invertDense(full, nCapture)
+      BlockMatrixOps.scatterBlocksToColumnMajor(iter, full, nCapture, rpbCapture, cpbCapture)
+      val inv = recursiveLimit match {
+        case Some(limit) =>
+          BlockMatrixOps.invertDenseRecursive(full, nCapture, rpbCapture, limit)
+          full
+        case None => BlockMatrixOps.invertDense(full, nCapture)
+      }
       BlockMatrixOps.sliceColumnMajorToBlocks(inv, nCapture, rpbCapture, cpbCapture).iterator
     }
 
@@ -883,6 +1281,26 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
       // path for A/B comparison.
       return if (config.driverLeafInverse) localInverse() else localInverseOnExecutor()
     }
+
+    if (config.multiplyStrategy == MultiplyStrategy.Auto && !config.driverLeafInverse &&
+        config.targetOutputPartitions.isEmpty && matrix.numRows() <= BlockMatrixOps.MaxLocalRecursiveSize) {
+      val result = invertOnExecutor(Some(config.limit))
+      // The parent manages distributed intermediates. At the root, preserve
+      // the recursive path's materialization and checkpoint contract.
+      if (depth == 0 &&
+          (config.useCheckpoints || shouldPersist(matrix, config.minBlockSizeForPersistence))) {
+        result.blocks.persist(iterativeStorageLevel)
+        try {
+          MatrixInternals.maybeCheckpoint(result.blocks, config.useCheckpoints)
+          result.blocks.count()
+        } catch {
+          case scala.util.control.NonFatal(error) =>
+            result.blocks.unpersist(false)
+            throw error
+        }
+      }
+      return result
+    }
     val m = (numBlockCols + 1) / 2
     val splitSize = math.min(matrix.numRows(), m.toLong * rowsPerBlock)
     val numParts = matrix.blocks.getNumPartitions
@@ -896,20 +1314,26 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
 
     var bmOut: BlockMatrix = null
     try {
-    // Audit #12: when the shared split RDD is cached (materializeSharedSplit),
-    // E/F/G/H are lazy filters over that cache — persisting them too would
-    // double-cache every block. Persist them only on the narrow path, and
-    // honor config.minBlockSizeForPersistence instead of a hardcoded threshold.
-    val persistQuadrants = !materializeSharedSplit
-    persistAndTrack(e, config.useCheckpoints, persistQuadrants && shouldPersist(e, persistThreshold))
-    persistAndTrack(f, config.useCheckpoints, persistQuadrants && shouldPersist(f, persistThreshold))
-    persistAndTrack(g, config.useCheckpoints, persistQuadrants && shouldPersist(g, persistThreshold))
-    persistAndTrack(h, config.useCheckpoints, persistQuadrants && shouldPersist(h, persistThreshold))
+    // Audit #12: when the shared split RDD (or already-cached input) backs
+    // E/F/G/H, they are lazy narrow filters — persisting them too would
+    // double-cache every block. Persist them only when uncached.
+    val persistQuadrants = !materializeSharedSplit && matrix.blocks.getStorageLevel == StorageLevel.NONE
+    persistAndTrack(e, useCheckpoints = false, persistQuadrants && shouldPersist(e, persistThreshold))
+    persistAndTrack(f, useCheckpoints = false, persistQuadrants && shouldPersist(f, persistThreshold))
+    persistAndTrack(g, useCheckpoints = false, persistQuadrants && shouldPersist(g, persistThreshold))
+    persistAndTrack(h, useCheckpoints = false, persistQuadrants && shouldPersist(h, persistThreshold))
 
     val recurseThresholdInBlocks = math.max(1, config.limit / colsPerBlock)
     // Local multiply selector. Default Auto picks Grid when its per-partition
     // working set is small enough, else CollectFree; Mllib is the collect-based
     // baseline for A/B benchmarking.
+    def useGridFor(left: BlockMatrix, right: BlockMatrix): Boolean =
+      config.multiplyStrategy match {
+        case MultiplyStrategy.Grid => true
+        case MultiplyStrategy.Auto => preferGridMultiply(left, right, midSplits)
+        case _                     => false
+      }
+
     def mul(left: BlockMatrix, right: BlockMatrix): BlockMatrix =
       config.multiplyStrategy match {
         case MultiplyStrategy.Mllib      => left.multiply(right, midSplits)
@@ -920,22 +1344,67 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
           else multiplyCollectFreeShuffle(left, right, midSplits)
       }
 
-    val eInv = invertPartition(e, m, recurseThresholdInBlocks, config, depth, "E_inv")
-    val geInv = withName(mul(g, eInv), "GE_inv")
-    val eInvF = withName(mul(eInv, f), "E_invF")
-    persistAndTrack(geInv, config.useCheckpoints, shouldPersist(geInv, persistThreshold))
-    persistAndTrack(eInvF, config.useCheckpoints, shouldPersist(eInvF, persistThreshold))
+    def mulWithBase(left: BlockMatrix, right: BlockMatrix, base: BlockMatrix, productScale: Double): BlockMatrix = {
+      if (useGridFor(left, right)) {
+        multiplyGridPartitioned(left, right, midSplits, base = Some(base), productScale = productScale)
+      } else {
+        val prod = mul(left, right)
+        if (BlockMatrixOps.coPartitioned(base.blocks, prod.blocks)) {
+          val combined = BlockMatrixOps.narrowCombineBlocks(base.blocks, prod.blocks, {
+            case (Some(b), Some(p)) => BlockMatrixOps.combineScaled(b, p, 1.0, productScale)
+            case (Some(b), None)    => b
+            case (None, Some(p))    =>
+              if (productScale == 1.0) p else MatrixInternals.scaleDenseCopy(p, productScale)
+            case (None, None)       => throw new IllegalStateException("Unexpected empty block pair")
+          })
+          new BlockMatrix(combined, base.rowsPerBlock, base.colsPerBlock, base.numRows(), base.numCols())
+        } else if (productScale == -1.0) {
+          base.subtract(prod)
+        } else if (productScale == 1.0) {
+          base.add(prod)
+        } else {
+          base.add(new BlockMatrixOps(prod).scalarMultiply(productScale))
+        }
+      }
+    }
 
-    val schur = withName(h.subtract(mul(g, eInvF)), "S")
-    persistAndTrack(schur, config.useCheckpoints, shouldPersist(schur, persistThreshold))
+    val eInv = invertPartition(e, m, recurseThresholdInBlocks, config, depth, "E_inv")
+    val eInvF = withName(mul(eInv, f), "E_invF")
+    persistAndTrack(eInvF, useCheckpoints = false, shouldPersist(eInvF, persistThreshold))
+
+    // Fuse GE^-1 and S = H - G * (E^-1 F) into one grid shuffle so G is
+    // replicated once and H is never separately shuffled by subtract().
+    val fuseSchur = useGridFor(g, eInv) && useGridFor(g, eInvF) &&
+      canFuseGEInvAndSchur(g, eInv, eInvF, midSplits)
+    val (geInv, schur) = if (fuseSchur) {
+      val (gi, sc) = multiplyFusedGEInvAndSchur(g, eInv, eInvF, h, midSplits)
+      (withName(gi, "GE_inv"), withName(sc, "S"))
+    } else {
+      val gi = withName(mul(g, eInv), "GE_inv")
+      persistAndTrack(gi, useCheckpoints = false, shouldPersist(gi, persistThreshold))
+      val sc = withName(mulWithBase(g, eInvF, h, -1.0), "S")
+      persistAndTrack(sc, useCheckpoints = false, shouldPersist(sc, persistThreshold))
+      (gi, sc)
+    }
 
     val sInv = invertPartition(schur, m, recurseThresholdInBlocks, config, depth, "S_inv")
-    val sInvGeInv = withName(mul(sInv, geInv), "S_invGE_inv")
-    val eInvFSInv = withName(mul(eInvF, sInv), "E_invFS_inv")
-    persistAndTrack(sInvGeInv, config.useCheckpoints, shouldPersist(sInvGeInv, persistThreshold))
-    persistAndTrack(eInvFSInv, config.useCheckpoints, shouldPersist(eInvFSInv, persistThreshold))
 
-    val topLeft = eInv.add(mul(eInvFSInv, geInv))
+    // Fuse the two independent multiplies S^-1 * (GE^-1) and (E^-1 F) * S^-1
+    // into one grid shuffle, deduplicating S^-1 on diagonal grid tiles.
+    val fuseSInv = useGridFor(sInv, geInv) && useGridFor(eInvF, sInv) &&
+      canFuseSInvPair(sInv, geInv, eInvF, midSplits)
+    val (sInvGeInv, eInvFSInv) = if (fuseSInv) {
+      val (sg, es) = multiplyFusedSInvPair(sInv, geInv, eInvF, midSplits)
+      (withName(sg, "S_invGE_inv"), withName(es, "E_invFS_inv"))
+    } else {
+      val sg = withName(mul(sInv, geInv), "S_invGE_inv")
+      val es = withName(mul(eInvF, sInv), "E_invFS_inv")
+      persistAndTrack(sg, useCheckpoints = false, shouldPersist(sg, persistThreshold))
+      persistAndTrack(es, useCheckpoints = false, shouldPersist(es, persistThreshold))
+      (sg, es)
+    }
+
+    val topLeft = mulWithBase(eInvFSInv, geInv, eInv, 1.0)
     val sc = topLeft.blocks.sparkContext
     val unionedBlocks = sc.union(
       topLeft.blocks,
@@ -943,7 +1412,9 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
       shiftAndScaleBlocks(sInvGeInv.blocks, rowOffset = m, scale = -1.0),
       shiftAndScaleBlocks(sInv.blocks, rowOffset = m, colOffset = m)
     )
-    val defaultOutputParts = math.max(numParts, math.min(unionedBlocks.getNumPartitions, numParts * 2))
+    // Keep partition count steady across recursion levels rather than doubling
+    // at every split (which inflates GridPartitioner2 replication upstream).
+    val defaultOutputParts = math.max(1, numParts)
     val outputParts = config.targetOutputPartitions.getOrElse(defaultOutputParts)
     val allBlocks = MatrixInternals.maybeCoalesceNoShuffle(unionedBlocks, outputParts, config.unionCoalesceThreshold)
     val bm = new BlockMatrix(allBlocks, rowsPerBlock, colsPerBlock, matrix.numRows(), matrix.numCols())
@@ -1173,8 +1644,7 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
     val perPartBlocks = gp.rowsPerPart.toLong * lColBlocks + gp.colsPerPart.toLong * lColBlocks
     val blockBytes = left.rowsPerBlock.toLong * left.colsPerBlock * 8L
     val perPartBytes = perPartBlocks * blockBytes
-    // ~128 MiB per partition working set.
-    if (perPartBytes > 128L * 1024L * 1024L) {
+    if (perPartBytes > BlockMatrixOps.MaxGridPerPartBytes) {
       return false
     }
     // Audit #15: Grid replicates every left block across its output row-band
@@ -1195,22 +1665,57 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
     gridShuffleBlocks <= collectFreeShuffleBlocks
   }
 
+  private def canFuseGEInvAndSchur(
+      g: BlockMatrix, eInv: BlockMatrix, eInvF: BlockMatrix, midSplits: Int): Boolean = {
+    val resBlocks = ((g.numRows() + g.rowsPerBlock - 1) / g.rowsPerBlock).toInt
+    val splitBlocks = ((g.numCols() + g.colsPerBlock - 1) / g.colsPerBlock).toInt
+    val eInvFCols = ((eInvF.numCols() + eInvF.colsPerBlock - 1) / eInvF.colsPerBlock).toInt
+    val gridCols = math.max(splitBlocks, eInvFCols)
+    val basePartitions = math.max(g.blocks.getNumPartitions, math.max(eInv.blocks.getNumPartitions, eInvF.blocks.getNumPartitions))
+    val numPartitions = math.max(1, basePartitions * math.max(1, math.min(midSplits, BlockMatrixOps.MaxGridMidSplits)))
+    val gp = BlockMatrixOps.GridPartitioner2.apply(resBlocks, gridCols, numPartitions)
+    val blockBytes = g.rowsPerBlock.toLong * g.colsPerBlock * 8L
+    val perPartBlocks =
+      gp.rowsPerPart.toLong * splitBlocks +
+        2L * gp.colsPerPart.toLong * splitBlocks +
+        gp.rowsPerPart.toLong * gp.colsPerPart.toLong
+    perPartBlocks * blockBytes <= BlockMatrixOps.MaxGridPerPartBytes
+  }
+
+  private def canFuseSInvPair(
+      sInv: BlockMatrix, geInv: BlockMatrix, eInvF: BlockMatrix, midSplits: Int): Boolean = {
+    val resBlocks = ((sInv.numRows() + sInv.rowsPerBlock - 1) / sInv.rowsPerBlock).toInt
+    val splitBlocks = ((eInvF.numRows() + eInvF.rowsPerBlock - 1) / eInvF.rowsPerBlock).toInt
+    val gridRows = math.max(resBlocks, splitBlocks)
+    val gridCols = math.max(resBlocks, splitBlocks)
+    val basePartitions = math.max(sInv.blocks.getNumPartitions, math.max(geInv.blocks.getNumPartitions, eInvF.blocks.getNumPartitions))
+    val numPartitions = math.max(1, basePartitions * math.max(1, math.min(midSplits, BlockMatrixOps.MaxGridMidSplits)))
+    val gp = BlockMatrixOps.GridPartitioner2.apply(gridRows, gridCols, numPartitions)
+    val blockBytes = sInv.rowsPerBlock.toLong * sInv.colsPerBlock * 8L
+    val perPartBlocks =
+      2L * gp.rowsPerPart.toLong * resBlocks +
+        2L * gp.colsPerPart.toLong * resBlocks
+    perPartBlocks * blockBytes <= BlockMatrixOps.MaxGridPerPartBytes
+  }
+
   /** SUMMA-style 2D grid multiply (Grid strategy), one shuffle stage, no driver
     * action and no final reduceByKey.
     *
-    * Uses MLlib's `GridPartitioner` to tile the OUTPUT block grid (lRowBlocks x
-    * rColBlocks) into a 2D array of partitions. Each left block (i, j) is
-    * replicated to every partition in output-row i, and each right block (j, k)
-    * to every partition in output-col k. A `cogroup` by grid partition then
-    * brings, for each output tile, all A[i, *] and B[*, k] together so every
-    * output block (i, k) is computed in exactly one partition (sum over j).
+    * Uses `GridPartitioner2` to tile the OUTPUT block grid (lRowBlocks x
+    * rColBlocks) into a 2D array of partitions. Streams directly via
+    * `partitionBy(gridPart).mapPartitions(..., preservesPartitioning = true)`
+    * (avoiding `groupByKey`'s extra buffer and preserving `gridPart` for
+    * downstream co-partitioned combines).
     *
-    * Compared to `multiplyCollectFreeShuffle` this is a single shuffle and moves
-    * O(n^2 * sqrt(P)) block-records instead of O(n^3) partials.
-    *
-    * Requires `left.colsPerBlock == right.rowsPerBlock` (inner block dimension).
+    * When `base` is provided, computes `base + productScale * (left * right)`
+    * in the same shuffle (each base block moves once with no replication).
     */
-  private def multiplyGridPartitioned(left: BlockMatrix, right: BlockMatrix, midSplits: Int): BlockMatrix = {
+  private def multiplyGridPartitioned(
+      left: BlockMatrix,
+      right: BlockMatrix,
+      midSplits: Int,
+      base: Option[BlockMatrix] = None,
+      productScale: Double = 1.0): BlockMatrix = {
     require(left.colsPerBlock == right.rowsPerBlock,
       s"Inner block dimension mismatch: left.colsPerBlock=${left.colsPerBlock} vs right.rowsPerBlock=${right.rowsPerBlock}")
     require(left.numCols() == right.numRows(),
@@ -1226,10 +1731,6 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
     val numPartitions = math.max(1, basePartitions * math.max(1, math.min(midSplits, BlockMatrixOps.MaxGridMidSplits)))
     val gridPart = BlockMatrixOps.GridPartitioner2.apply(lRowBlocks, rColBlocks, numPartitions)
 
-    // For each output row i, the distinct partitions in its row-band; for each
-    // output col k, the distinct partitions in its col-band. A left block (i, j)
-    // must reach every partition handling some (i, k); a right block (j, k) every
-    // partition handling some (i, k).
     val rowBandPartitions: Array[Array[Int]] = Array.tabulate(lRowBlocks) { i =>
       (0 until rColBlocks).iterator.map(k => gridPart.getPartition((i, k))).toArray.distinct
     }
@@ -1240,58 +1741,247 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
     val rowBandBcast = left.blocks.sparkContext.broadcast(rowBandPartitions)
     val colBandBcast = left.blocks.sparkContext.broadcast(colBandPartitions)
 
-    // Tag left blocks (i, j) with their row-band partitions and right blocks
-    // (j, k) with their col-band partitions, then group by partition id. Using a
-    // case class gives a clean ClassTag for groupByKey. For left we store
-    // (idxA=i, idxB=j); for right (idxA=k, idxB=j) so the per-partition step can
-    // key lefts by i and rights by k.
     val leftTagged: RDD[(Int, BlockMatrixOps.GridTaggedBlock)] = left.blocks.flatMap { case ((i, j), blk) =>
-      rowBandBcast.value(i).iterator.map(p => (p, BlockMatrixOps.GridTaggedBlock(isLeft = true, idxA = i, idxB = j, blk)))
+      rowBandBcast.value(i).iterator.map(p => (p, BlockMatrixOps.GridTaggedBlock(BlockMatrixOps.RoleLeft, i, j, blk)))
     }
     val rightTagged: RDD[(Int, BlockMatrixOps.GridTaggedBlock)] = right.blocks.flatMap { case ((j, k), blk) =>
-      colBandBcast.value(k).iterator.map(p => (p, BlockMatrixOps.GridTaggedBlock(isLeft = false, idxA = k, idxB = j, blk)))
+      colBandBcast.value(k).iterator.map(p => (p, BlockMatrixOps.GridTaggedBlock(BlockMatrixOps.RoleRight, k, j, blk)))
     }
+    val combined: RDD[(Int, BlockMatrixOps.GridTaggedBlock)] = base match {
+      case Some(b) =>
+        val baseTagged = b.blocks.map { case ((i, k), blk) =>
+          (gridPart.getPartition((i, k)), BlockMatrixOps.GridTaggedBlock(BlockMatrixOps.RoleBase, i, k, blk))
+        }
+        left.blocks.sparkContext.union(leftTagged, rightTagged, baseTagged)
+      case None =>
+        leftTagged.union(rightTagged)
+    }
+    val hasBase = base.isDefined
 
-    val productBlocks = leftTagged.union(rightTagged).groupByKey(gridPart).flatMap { case (_, blocks) =>
+    val productBlocks = combined.partitionBy(gridPart).mapPartitions({ iter =>
       val leftByI = mutable.HashMap.empty[Int, mutable.HashMap[Int, DenseMatrix]]
       val rightByK = mutable.HashMap.empty[Int, mutable.HashMap[Int, DenseMatrix]]
-      blocks.foreach { tb =>
-        // Densify once per (block, role): raw dgemm needs non-transposed
-        // column-major operands (sparse/transposed blocks would otherwise be
-        // re-densified per inner product inside multiplyBlocks).
-        if (tb.isLeft) {
-          leftByI.getOrElseUpdate(tb.idxA, mutable.HashMap.empty[Int, DenseMatrix]).put(tb.idxB, BlockMatrixOps.densified(tb.block))
+      val baseByIK = if (hasBase) Some(mutable.HashMap.empty[(Int, Int), Matrix]) else None
+      while (iter.hasNext) {
+        val tb = iter.next()._2
+        val role = tb.role
+        if (role == BlockMatrixOps.RoleLeft) {
+          leftByI.getOrElseUpdate(tb.idxA, mutable.HashMap.empty[Int, DenseMatrix])
+            .put(tb.idxB, BlockMatrixOps.densified(tb.block))
+        } else if (role == BlockMatrixOps.RoleRight) {
+          rightByK.getOrElseUpdate(tb.idxA, mutable.HashMap.empty[Int, DenseMatrix])
+            .put(tb.idxB, BlockMatrixOps.densified(tb.block))
         } else {
-          rightByK.getOrElseUpdate(tb.idxA, mutable.HashMap.empty[Int, DenseMatrix]).put(tb.idxB, BlockMatrixOps.densified(tb.block))
+          baseByIK.foreach(_.put((tb.idxA, tb.idxB), tb.block))
         }
       }
-      // Each output block (i, k) in this grid tile is computed exactly once:
-      // C(i, k) = sum_j A(i, j) * B(j, k), accumulated into ONE gemm output
-      // (beta = 1) instead of a fresh product + clone per inner index.
-      val useGemm = BlockMatrixOps.denseBlas.isDefined
-      (for (i <- leftByI.keys; k <- rightByK.keys) yield {
-        val aRow = leftByI(i)
-        val bCol = rightByK(k)
-        var acc: DenseMatrix = null
-        aRow.foreach { case (j, a) =>
-          bCol.get(j) match {
-            case Some(b) =>
-              if (acc == null) {
-                val prod = BlockMatrixOps.multiplyBlocks(a, b)
-                acc = BlockMatrixOps.densified(prod)
-              } else if (useGemm) {
-                BlockMatrixOps.gemmAccumulate(a, b, acc)
-              } else {
-                acc = BlockMatrixOps.densified(BlockMatrixOps.addBlocks(acc, BlockMatrixOps.multiplyBlocks(a, b)))
-              }
-            case None =>
-          }
-        }
-        ((i, k), acc: Matrix)
-      }).filter { case (_, m) => m != null }.iterator
-    }
+      val out = new ArrayBuffer[((Int, Int), Matrix)]()
+      BlockMatrixOps.computeGridTileProduct(leftByI, rightByK, baseByIK, productScale, (k, m) => out += ((k, m)))
+      out.iterator
+    }, preservesPartitioning = true)
 
     new BlockMatrix(productBlocks, left.rowsPerBlock, right.colsPerBlock, left.numRows(), right.numCols())
+  }
+
+  /** Compute `GE^-1` and `S = H - G * (E^-1 F)` in a single grid shuffle.
+    * `G` is replicated once across each output row-band and `H` is routed once
+    * to its destination tile with no separate subtract shuffle.
+    */
+  private def multiplyFusedGEInvAndSchur(
+      g: BlockMatrix,
+      eInv: BlockMatrix,
+      eInvF: BlockMatrix,
+      h: BlockMatrix,
+      midSplits: Int): (BlockMatrix, BlockMatrix) = {
+    val resBlocks = ((g.numRows() + g.rowsPerBlock - 1) / g.rowsPerBlock).toInt
+    val splitBlocks = ((g.numCols() + g.colsPerBlock - 1) / g.colsPerBlock).toInt
+    val eInvFCols = ((eInvF.numCols() + eInvF.colsPerBlock - 1) / eInvF.colsPerBlock).toInt
+    val gridCols = math.max(splitBlocks, eInvFCols)
+    val basePartitions = math.max(g.blocks.getNumPartitions, math.max(eInv.blocks.getNumPartitions, eInvF.blocks.getNumPartitions))
+    val numPartitions = math.max(1, basePartitions * math.max(1, math.min(midSplits, BlockMatrixOps.MaxGridMidSplits)))
+    val gridPart = BlockMatrixOps.GridPartitioner2.apply(resBlocks, gridCols, numPartitions)
+
+    val sc = g.blocks.sparkContext
+    val rowBandPartitions: Array[Array[Int]] = Array.tabulate(resBlocks) { i =>
+      (0 until gridCols).iterator.map(k => gridPart.getPartition((i, k))).toArray.distinct
+    }
+    val colBandEInv: Array[Array[Int]] = Array.tabulate(splitBlocks) { k =>
+      (0 until resBlocks).iterator.map(i => gridPart.getPartition((i, k))).toArray.distinct
+    }
+    val colBandEInvF: Array[Array[Int]] = Array.tabulate(eInvFCols) { k =>
+      (0 until resBlocks).iterator.map(i => gridPart.getPartition((i, k))).toArray.distinct
+    }
+
+    val rowBandBcast = sc.broadcast(rowBandPartitions)
+    val colBandEInvBcast = sc.broadcast(colBandEInv)
+    val colBandEInvFBcast = sc.broadcast(colBandEInvF)
+
+    val gTagged = g.blocks.flatMap { case ((i, j), blk) =>
+      rowBandBcast.value(i).iterator.map(p => (p, BlockMatrixOps.GridTaggedBlock(BlockMatrixOps.RoleLeft, i, j, blk)))
+    }
+    val eInvTagged = eInv.blocks.flatMap { case ((j, k), blk) =>
+      colBandEInvBcast.value(k).iterator.map(p => (p, BlockMatrixOps.GridTaggedBlock(BlockMatrixOps.RoleRight, k, j, blk)))
+    }
+    val eInvFTagged = eInvF.blocks.flatMap { case ((j, k), blk) =>
+      colBandEInvFBcast.value(k).iterator.map(p => (p, BlockMatrixOps.GridTaggedBlock(BlockMatrixOps.RoleRight2, k, j, blk)))
+    }
+    val hTagged = h.blocks.map { case ((i, k), blk) =>
+      (gridPart.getPartition((i, k)), BlockMatrixOps.GridTaggedBlock(BlockMatrixOps.RoleBase2, i, k, blk))
+    }
+
+    val fused = sc.union(gTagged, eInvTagged, eInvFTagged, hTagged)
+      .partitionBy(gridPart)
+      .mapPartitions({ iter =>
+        val gByI = mutable.HashMap.empty[Int, mutable.HashMap[Int, DenseMatrix]]
+        val eInvByK = mutable.HashMap.empty[Int, mutable.HashMap[Int, DenseMatrix]]
+        val eInvFByK = mutable.HashMap.empty[Int, mutable.HashMap[Int, DenseMatrix]]
+        val hByIK = mutable.HashMap.empty[(Int, Int), Matrix]
+        while (iter.hasNext) {
+          val tb = iter.next()._2
+          tb.role match {
+            case BlockMatrixOps.RoleLeft =>
+              gByI.getOrElseUpdate(tb.idxA, mutable.HashMap.empty[Int, DenseMatrix])
+                .put(tb.idxB, BlockMatrixOps.densified(tb.block))
+            case BlockMatrixOps.RoleRight =>
+              eInvByK.getOrElseUpdate(tb.idxA, mutable.HashMap.empty[Int, DenseMatrix])
+                .put(tb.idxB, BlockMatrixOps.densified(tb.block))
+            case BlockMatrixOps.RoleRight2 =>
+              eInvFByK.getOrElseUpdate(tb.idxA, mutable.HashMap.empty[Int, DenseMatrix])
+                .put(tb.idxB, BlockMatrixOps.densified(tb.block))
+            case _ =>
+              hByIK.put((tb.idxA, tb.idxB), tb.block)
+          }
+        }
+        val out = new ArrayBuffer[((Int, Int), (Byte, Matrix))]()
+        BlockMatrixOps.computeGridTileProduct(gByI, eInvByK, None, 1.0, (k, m) => out += ((k, (0.toByte, m))))
+        BlockMatrixOps.computeGridTileProduct(gByI, eInvFByK, Some(hByIK), -1.0, (k, m) => out += ((k, (1.toByte, m))))
+        out.iterator
+      }, preservesPartitioning = true)
+
+    fused.persist(iterativeStorageLevel)
+    cachedRDDs.addOne(fused)
+
+    val geInvBlocks = fused.filter(_._2._1 == 0.toByte).mapValues(_._2)
+    val schurBlocks = fused.filter(_._2._1 == 1.toByte).mapValues(_._2)
+    (
+      new BlockMatrix(geInvBlocks, g.rowsPerBlock, eInv.colsPerBlock, g.numRows(), eInv.numCols()),
+      new BlockMatrix(schurBlocks, h.rowsPerBlock, h.colsPerBlock, h.numRows(), h.numCols())
+    )
+  }
+
+  /** Compute `S^-1 * (GE^-1)` and `(E^-1 F) * S^-1` in a single grid shuffle,
+    * deduplicating `S^-1` blocks that serve both roles on diagonal tiles.
+    */
+  private def multiplyFusedSInvPair(
+      sInv: BlockMatrix,
+      geInv: BlockMatrix,
+      eInvF: BlockMatrix,
+      midSplits: Int): (BlockMatrix, BlockMatrix) = {
+    val resBlocks = ((sInv.numRows() + sInv.rowsPerBlock - 1) / sInv.rowsPerBlock).toInt
+    val splitBlocks = ((eInvF.numRows() + eInvF.rowsPerBlock - 1) / eInvF.rowsPerBlock).toInt
+    val gridRows = math.max(resBlocks, splitBlocks)
+    val gridCols = math.max(resBlocks, splitBlocks)
+    val basePartitions = math.max(sInv.blocks.getNumPartitions, math.max(geInv.blocks.getNumPartitions, eInvF.blocks.getNumPartitions))
+    val numPartitions = math.max(1, basePartitions * math.max(1, math.min(midSplits, BlockMatrixOps.MaxGridMidSplits)))
+    val gridPart = BlockMatrixOps.GridPartitioner2.apply(gridRows, gridCols, numPartitions)
+
+    val sc = sInv.blocks.sparkContext
+    val rowBandPartitions: Array[Array[Int]] = Array.tabulate(gridRows) { i =>
+      (0 until gridCols).iterator.map(k => gridPart.getPartition((i, k))).toArray.distinct
+    }
+    val colBandPartitions: Array[Array[Int]] = Array.tabulate(gridCols) { k =>
+      (0 until gridRows).iterator.map(i => gridPart.getPartition((i, k))).toArray.distinct
+    }
+
+    val rowBandBcast = sc.broadcast(rowBandPartitions)
+    val colBandBcast = sc.broadcast(colBandPartitions)
+
+    val sInvTagged = sInv.blocks.flatMap { case ((a, b), blk) =>
+      val rb = rowBandBcast.value(a)
+      val cb = colBandBcast.value(b)
+      val out = new ArrayBuffer[(Int, BlockMatrixOps.GridTaggedBlock)](rb.length + cb.length)
+      var ri = 0
+      while (ri < rb.length) {
+        val p = rb(ri)
+        var inBoth = false
+        var ci = 0
+        while (ci < cb.length && !inBoth) {
+          if (cb(ci) == p) inBoth = true
+          ci += 1
+        }
+        val role = if (inBoth) BlockMatrixOps.RoleBoth12 else BlockMatrixOps.RoleLeft
+        out += ((p, BlockMatrixOps.GridTaggedBlock(role, a, b, blk)))
+        ri += 1
+      }
+      var ci = 0
+      while (ci < cb.length) {
+        val p = cb(ci)
+        var inRow = false
+        ri = 0
+        while (ri < rb.length && !inRow) {
+          if (rb(ri) == p) inRow = true
+          ri += 1
+        }
+        if (!inRow) {
+          out += ((p, BlockMatrixOps.GridTaggedBlock(BlockMatrixOps.RoleRight2, b, a, blk)))
+        }
+        ci += 1
+      }
+      out.iterator
+    }
+    val geInvTagged = geInv.blocks.flatMap { case ((j, k), blk) =>
+      colBandBcast.value(k).iterator.map(p => (p, BlockMatrixOps.GridTaggedBlock(BlockMatrixOps.RoleRight, k, j, blk)))
+    }
+    val eInvFTagged = eInvF.blocks.flatMap { case ((i, j), blk) =>
+      rowBandBcast.value(i).iterator.map(p => (p, BlockMatrixOps.GridTaggedBlock(BlockMatrixOps.RoleLeft2, i, j, blk)))
+    }
+
+    val fused = sc.union(sInvTagged, geInvTagged, eInvFTagged)
+      .partitionBy(gridPart)
+      .mapPartitions({ iter =>
+        val sInvLeft = mutable.HashMap.empty[Int, mutable.HashMap[Int, DenseMatrix]]
+        val geInvRight = mutable.HashMap.empty[Int, mutable.HashMap[Int, DenseMatrix]]
+        val eInvFLeft = mutable.HashMap.empty[Int, mutable.HashMap[Int, DenseMatrix]]
+        val sInvRight = mutable.HashMap.empty[Int, mutable.HashMap[Int, DenseMatrix]]
+        while (iter.hasNext) {
+          val tb = iter.next()._2
+          tb.role match {
+            case BlockMatrixOps.RoleLeft =>
+              sInvLeft.getOrElseUpdate(tb.idxA, mutable.HashMap.empty[Int, DenseMatrix])
+                .put(tb.idxB, BlockMatrixOps.densified(tb.block))
+            case BlockMatrixOps.RoleRight =>
+              geInvRight.getOrElseUpdate(tb.idxA, mutable.HashMap.empty[Int, DenseMatrix])
+                .put(tb.idxB, BlockMatrixOps.densified(tb.block))
+            case BlockMatrixOps.RoleLeft2 =>
+              eInvFLeft.getOrElseUpdate(tb.idxA, mutable.HashMap.empty[Int, DenseMatrix])
+                .put(tb.idxB, BlockMatrixOps.densified(tb.block))
+            case BlockMatrixOps.RoleRight2 =>
+              sInvRight.getOrElseUpdate(tb.idxA, mutable.HashMap.empty[Int, DenseMatrix])
+                .put(tb.idxB, BlockMatrixOps.densified(tb.block))
+            case BlockMatrixOps.RoleBoth12 =>
+              val dm = BlockMatrixOps.densified(tb.block)
+              sInvLeft.getOrElseUpdate(tb.idxA, mutable.HashMap.empty[Int, DenseMatrix])
+                .put(tb.idxB, dm)
+              sInvRight.getOrElseUpdate(tb.idxB, mutable.HashMap.empty[Int, DenseMatrix])
+                .put(tb.idxA, dm)
+            case _ =>
+          }
+        }
+        val out = new ArrayBuffer[((Int, Int), (Byte, Matrix))]()
+        BlockMatrixOps.computeGridTileProduct(sInvLeft, geInvRight, None, 1.0, (k, m) => out += ((k, (0.toByte, m))))
+        BlockMatrixOps.computeGridTileProduct(eInvFLeft, sInvRight, None, 1.0, (k, m) => out += ((k, (1.toByte, m))))
+        out.iterator
+      }, preservesPartitioning = true)
+
+    fused.persist(iterativeStorageLevel)
+    cachedRDDs.addOne(fused)
+
+    val sInvGeInvBlocks = fused.filter(_._2._1 == 0.toByte).mapValues(_._2)
+    val eInvFSInvBlocks = fused.filter(_._2._1 == 1.toByte).mapValues(_._2)
+    (
+      new BlockMatrix(sInvGeInvBlocks, sInv.rowsPerBlock, geInv.colsPerBlock, sInv.numRows(), geInv.numCols()),
+      new BlockMatrix(eInvFSInvBlocks, eInvF.rowsPerBlock, sInv.colsPerBlock, eInvF.numRows(), sInv.numCols())
+    )
   }
 
   private[sparkinverse] def squareBlocks(midSplits: Int): BlockMatrix =
