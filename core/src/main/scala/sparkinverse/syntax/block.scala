@@ -1,7 +1,8 @@
 package sparkinverse.syntax
 
-import org.apache.spark.mllib.linalg.distributed.BlockMatrix
-import sparkinverse.api.{IterativeInverseConfig, PseudoInverseSide, RecursiveInverseConfig}
+import org.apache.spark.mllib.linalg.distributed.{BlockMatrix, CoordinateMatrix}
+import sparkinverse.algorithms.NystromWoodburyResult
+import sparkinverse.api.{CholeskyConfig, FsaiConfig, IterativeInverseConfig, NystromConfig, PseudoInverseSide, RecursiveInverseConfig, SpaiConfig}
 import sparkinverse.block.BlockMatrixOps
 
 object block {
@@ -12,6 +13,14 @@ object block {
     def inverse(config: RecursiveInverseConfig): BlockMatrix = ops.inverse(config)
     def iterativeInverse(config: IterativeInverseConfig = IterativeInverseConfig()): BlockMatrix =
       ops.iterativeInverse(config)
+    def choleskyInverse(config: CholeskyConfig = CholeskyConfig()): BlockMatrix =
+      ops.choleskyInverse(config)
+    def spaiInverse(config: SpaiConfig = SpaiConfig()): CoordinateMatrix =
+      ops.spaiInverse(config)
+    def fsaiInverse(config: FsaiConfig = FsaiConfig()): CoordinateMatrix =
+      ops.fsaiInverse(config)
+    def nystromWoodburyInverse(config: NystromConfig = NystromConfig()): NystromWoodburyResult =
+      ops.nystromWoodburyInverse(config)
     def localInverse(): BlockMatrix = ops.localInverse()
     def svdInverse(): BlockMatrix = ops.svdInverse()
     def luInverse(): BlockMatrix = ops.luInverse()

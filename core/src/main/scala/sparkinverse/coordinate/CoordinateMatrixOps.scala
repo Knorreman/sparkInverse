@@ -3,7 +3,8 @@ package sparkinverse.coordinate
 import org.apache.spark.HashPartitioner
 import org.apache.spark.Partitioner
 import org.apache.spark.mllib.linalg.distributed.{CoordinateMatrix, MatrixEntry}
-import sparkinverse.api.{IterativeInverseConfig, PseudoInverseSide, RecursiveInverseConfig}
+import sparkinverse.algorithms.{NystromWoodburyResult, SparseApproxInverse}
+import sparkinverse.api.{CholeskyConfig, FsaiConfig, IterativeInverseConfig, NystromConfig, PseudoInverseSide, RecursiveInverseConfig, SpaiConfig}
 import sparkinverse.block.BlockMatrixOps
 
 object CoordinateMatrixOps {
@@ -76,6 +77,18 @@ final class CoordinateMatrixOps private[sparkinverse] (val matrix: CoordinateMat
 
   def iterativeInverse(config: IterativeInverseConfig = IterativeInverseConfig()): CoordinateMatrix =
     fromBlock(_.iterativeInverse(config))
+
+  def choleskyInverse(config: CholeskyConfig = CholeskyConfig()): CoordinateMatrix =
+    fromBlock(_.choleskyInverse(config))
+
+  def spaiInverse(config: SpaiConfig = SpaiConfig()): CoordinateMatrix =
+    SparseApproxInverse.spai(matrix, config)
+
+  def fsaiInverse(config: FsaiConfig = FsaiConfig()): CoordinateMatrix =
+    SparseApproxInverse.fsai(matrix, config)
+
+  def nystromWoodburyInverse(config: NystromConfig = NystromConfig()): NystromWoodburyResult =
+    new BlockMatrixOps(toBlock).nystromWoodburyInverse(config)
 
   def multiply(other: CoordinateMatrix): CoordinateMatrix = multiply(matrix, other)
 

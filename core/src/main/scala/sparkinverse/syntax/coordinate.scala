@@ -2,7 +2,8 @@ package sparkinverse.syntax
 
 import org.apache.spark.Partitioner
 import org.apache.spark.mllib.linalg.distributed.CoordinateMatrix
-import sparkinverse.api.{IterativeInverseConfig, PseudoInverseSide, RecursiveInverseConfig}
+import sparkinverse.algorithms.NystromWoodburyResult
+import sparkinverse.api.{CholeskyConfig, FsaiConfig, IterativeInverseConfig, NystromConfig, PseudoInverseSide, RecursiveInverseConfig, SpaiConfig}
 import sparkinverse.coordinate.CoordinateMatrixOps
 
 object coordinate {
@@ -13,6 +14,14 @@ object coordinate {
     def inverse(config: RecursiveInverseConfig): CoordinateMatrix = ops.inverse(config)
     def iterativeInverse(config: IterativeInverseConfig = IterativeInverseConfig()): CoordinateMatrix =
       ops.iterativeInverse(config)
+    def choleskyInverse(config: CholeskyConfig = CholeskyConfig()): CoordinateMatrix =
+      ops.choleskyInverse(config)
+    def spaiInverse(config: SpaiConfig = SpaiConfig()): CoordinateMatrix =
+      ops.spaiInverse(config)
+    def fsaiInverse(config: FsaiConfig = FsaiConfig()): CoordinateMatrix =
+      ops.fsaiInverse(config)
+    def nystromWoodburyInverse(config: NystromConfig = NystromConfig()): NystromWoodburyResult =
+      ops.nystromWoodburyInverse(config)
     def localInverse(): CoordinateMatrix = ops.localInverse()
     def svdInverse(): CoordinateMatrix = ops.svdInverse()
     def pseudoInverse(side: PseudoInverseSide): CoordinateMatrix = ops.pseudoInverse(side)
