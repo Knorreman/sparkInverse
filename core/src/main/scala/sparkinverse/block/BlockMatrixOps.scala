@@ -5,7 +5,8 @@ import org.apache.spark.mllib.linalg.distributed.{BlockMatrix, CoordinateMatrix,
 import org.apache.spark.mllib.linalg.{DenseMatrix, DenseVector, Matrix, SparseMatrix}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.storage.StorageLevel
-import sparkinverse.api.{AlphaStrategy, IterativeInverseConfig, MultiplyStrategy, PseudoInverseSide, RecursiveInverseConfig}
+import sparkinverse.algorithms.{CholeskyInverse, Multiply25D, NystromWoodburyInverse, NystromWoodburyResult, SparseApproxInverse}
+import sparkinverse.api.{AlphaStrategy, CholeskyConfig, FsaiConfig, IterativeInverseConfig, IterativeMultiplyStrategy, MultiplyStrategy, NystromConfig, PseudoInverseSide, RecursiveInverseConfig, SpaiConfig}
 import sparkinverse.core.MatrixInternals
 
 import scala.collection.mutable
@@ -337,7 +338,7 @@ private[sparkinverse] object BlockMatrixOps {
     * locally (no Spark). Never throws: singular matrices fall back to the SVD
     * pseudo-inverse.
     */
-  private[block] def invertDense(colMajor: Array[Double], n: Int): Array[Double] =
+  private[sparkinverse] def invertDense(colMajor: Array[Double], n: Int): Array[Double] =
     try invertDenseLu(colMajor, n)
     catch { case _: IllegalArgumentException => invertDenseSvd(colMajor, n) }
 
@@ -453,7 +454,7 @@ private[sparkinverse] object BlockMatrixOps {
     * partial edge blocks). Used by both the driver-side `luInverse` slicing
     * and the executor-side leaf inversion.
     */
-  private[block] def sliceColumnMajorToBlocks(inv: Array[Double], n: Int,
+  private[sparkinverse] def sliceColumnMajorToBlocks(inv: Array[Double], n: Int,
                                                rowsPerBlock: Int, colsPerBlock: Int): Seq[((Int, Int), Matrix)] = {
     val numRowBlocks = (n + rowsPerBlock - 1) / rowsPerBlock
     val numColBlocks = (n + colsPerBlock - 1) / colsPerBlock
@@ -2266,13 +2267,13 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
 
     def alignedEyeFor(operand: BlockMatrix): Option[BlockMatrix] = {
       operand.blocks.partitioner match {
-        case Some(hp: HashPartitioner) =>
-          if (eyeAligned == null || eyeAligned.blocks.getNumPartitions != hp.numPartitions) {
+        case Some(p) =>
+          if (eyeAligned == null || !eyeAligned.blocks.partitioner.contains(p)) {
             if (eyeAligned != null) {
               eyeAligned.blocks.unpersist(true)
             }
             eyeAligned = new BlockMatrix(
-              eye.blocks.partitionBy(new HashPartitioner(hp.numPartitions)),
+              eye.blocks.partitionBy(p),
               matrix.rowsPerBlock, matrix.colsPerBlock, n, n)
             eyeAligned.blocks.persist(storageLevel)
           }
@@ -2344,9 +2345,16 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
     // recursive inverse's materialize-then-release discipline. Checkpointing
     // still only happens every `checkpointEvery` iterations; count() always
     // runs so the persisted cache is actually populated.
+    def mulIter(left: BlockMatrix, right: BlockMatrix): BlockMatrix =
+      config.multiplyStrategy match {
+        case IterativeMultiplyStrategy.CollectFree  => multiplyCollectFreeShuffle(left, right, midSplits)
+        case IterativeMultiplyStrategy.Grid         => Multiply25D.multiply(left, right, replication = 1)
+        case IterativeMultiplyStrategy.Grid25D(rep) => Multiply25D.multiply(left, right, replication = rep)
+      }
+
     def updateX(correction: BlockMatrix, extraPowers: Seq[BlockMatrix]): Unit = {
       val oldX = x
-      x = multiplyCollectFreeShuffle(oldX, correction, midSplits)
+      x = mulIter(oldX, correction)
       x.blocks.persist(storageLevel)
       if (iter % checkpointEvery == 0) {
         MatrixInternals.maybeCheckpoint(x.blocks, config.useCheckpoints)
@@ -2371,7 +2379,7 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
       var extraPowers: Seq[BlockMatrix] = Seq.empty
       var fusedRef: Option[RDD[((Int, Int), (Matrix, Double))]] = None
       try {
-        ax = multiplyCollectFreeShuffle(matrix, x, midSplits)
+        ax = mulIter(matrix, x)
         ax.blocks.persist(storageLevel)
         val shouldCheckConvergence = iter == 1 || iter % convergenceCheckInterval == 0
 
@@ -2393,7 +2401,7 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
           MatrixInternals.maybeCheckpoint(x.blocks, config.useCheckpoints)
 
           // Recompute residual with new X
-          axNew = multiplyCollectFreeShuffle(matrix, x, midSplits)
+          axNew = mulIter(matrix, x)
           axNew.blocks.persist(storageLevel)
           residualNew = eyeCombine(axNew, 1.0, -1.0)
           residualNew.blocks.persist(storageLevel)
@@ -2598,6 +2606,30 @@ final class BlockMatrixOps private[sparkinverse] (val matrix: BlockMatrix) {
 
   def iterativeInverse(config: IterativeInverseConfig = IterativeInverseConfig()): BlockMatrix =
     iterativeInverseInternal(config)
+
+  /** Exact symmetric positive-definite (SPD) block-recursive inverse using
+    * native LAPACK `dpotrf`/`dpotri` leaves and 4 multiplies per level instead of 6.
+    */
+  def choleskyInverse(config: CholeskyConfig = CholeskyConfig()): BlockMatrix =
+    CholeskyInverse.invert(matrix, config)
+
+  /** Sparse Approximate Inverse (`M ≈ A^-1`) minimizing `||A M - I||_F`
+    * column-by-column in parallel via local LAPACK least-squares solves.
+    */
+  def spaiInverse(config: SpaiConfig = SpaiConfig()): CoordinateMatrix =
+    SparseApproxInverse.spai(matrix, config)
+
+  /** Factorized Sparse Approximate Inverse (`G^T G ≈ A^-1`) for SPD matrices.
+    * Returns the sparse lower-triangular factor `G`.
+    */
+  def fsaiInverse(config: FsaiConfig = FsaiConfig()): CoordinateMatrix =
+    SparseApproxInverse.fsai(matrix, config)
+
+  /** Randomized Nyström + Sherman–Morrison–Woodbury inverse of `(A + μ I)^-1`
+    * for low-rank + ridge SPD matrices (e.g. kernel/Gram matrices).
+    */
+  def nystromWoodburyInverse(config: NystromConfig = NystromConfig()): NystromWoodburyResult =
+    NystromWoodburyInverse.invert(matrix, config)
 
   def pseudoInverse(side: PseudoInverseSide): BlockMatrix = pseudoInverse(side, RecursiveInverseConfig())
 

@@ -108,8 +108,12 @@ blockMatrix.iterativeInverse(IterativeInverseConfig(order = 3, maxIter = 20))
 
 For `BlockMatrix` and `CoordinateMatrix`:
 
-- `inverse`
-- `iterativeInverse` (set order in `IterativeInverseConfig.order`)
+- `inverse` — general block-recursive Schur complement (exact)
+- `choleskyInverse` — symmetric block-recursive inverse with LAPACK `dpotrf`/`dpotri` leaves (exact, SPD only)
+- `spaiInverse` — sparse approximate inverse minimizing `‖AM - I‖_F` column-by-column in parallel
+- `fsaiInverse` — factorized sparse approximate inverse returning lower-triangular `G` with `GᵀG ≈ A⁻¹` (SPD)
+- `nystromWoodburyInverse` — randomized Nyström + Sherman–Morrison–Woodbury inverse of `(A + μI)⁻¹` (low-rank + ridge PSD)
+- `iterativeInverse` (set order and `multiplyStrategy` in `IterativeInverseConfig`, defaults to 2.5D grid)
 - `localInverse`
 - `svdInverse`
 - `pseudoInverse(PseudoInverseSide.Left|Right)`
@@ -161,16 +165,26 @@ Additional distributed arithmetic helpers for `CoordinateMatrix`:
 | `stallPatience`            | `Int`           | `3`                   | Stop after N consecutive checks with no improvement (0 = never stop) |
 | `adaptiveOrder`            | `Boolean`       | `false`               | Reduce hyperpower order as residual shrinks       |
 | `adaptiveOrderFallback`    | `Double`        | `0.3`                 | Switch to order 2 when `‖R‖_F/√n` below threshold |
+| `multiplyStrategy`         | `IterativeMultiplyStrategy` | `Grid25D(2)` | `CollectFree`, `Grid` (2D), or `Grid25D(c)` (2.5D) |
+
+### Additional Algorithm Configs
+
+- `CholeskyConfig`: `limit` (`2048`), `midSplits` (`1`), `useCheckpoints` (`true`), `targetOutputPartitions`, `unionCoalesceThreshold`
+- `SpaiConfig`: `maxPatternPerCol` (`32`), `useTwoHopPattern` (`false`), `regularization` (`1e-12`)
+- `FsaiConfig`: `maxPatternPerRow` (`32`), `regularization` (`1e-10`)
+- `NystromConfig`: `rank` (`64`), `oversampling` (`16`), `powerIterations` (`0`), `ridgeLambda` (`1e-2`), `seed` (`42L`)
 
 ## Choosing An Algorithm
 
-- Use recursive inversion as the default general-purpose algorithm.
-- Use iterative inversion when the matrix is well-conditioned enough for Newton-Schulz to converge quickly.
-- Use `iterativeInverse(IterativeInverseConfig(order = 3, ...))` for cubic hyperpower when you want fewer iterations at the cost of more multiplies per step.
-- **Use `AlphaStrategy.Frobenius`** (default) for a safe zero-shuffle α computation.
-- **Use `AlphaStrategy.PowerIteration`** on ill-conditioned matrices (κ > 1000) where a precise σ₁² estimate is worth extra distributed multiplies.
-- **Use `AlphaStrategy.Adaptive`** only experimentally; it conservatively shrinks the Frobenius α after the first residual and is intended for stability, not guaranteed acceleration.
-- Use `localInverse` or `svdInverse` only for matrices small enough to collect to the driver.
+See [docs/algorithm-guide.md](docs/algorithm-guide.md) for the full decision guide, API examples, and benchmark comparison.
+
+- **General dense (exact):** `inverse()` (default Schur-complement recursion).
+- **SPD dense (exact):** `choleskyInverse()` (~1.5× faster and ~25% less shuffle than general Schur).
+- **Large sparse (approximate):** `spaiInverse()` (general) or `fsaiInverse()` (SPD, preserves symmetry/PD).
+- **Large dense low-rank + ridge `(K + μI)⁻¹`:** `nystromWoodburyInverse()` (prefer `.applyTo(rhs)` over `.toBlockMatrix()`).
+- **Well-conditioned dense (iterative):** `iterativeInverse()` (defaults to `IterativeMultiplyStrategy.Grid25D(2)`, ~60% less shuffle than legacy `CollectFree`).
+- **Alpha scaling for `iterativeInverse`:** `AlphaStrategy.Frobenius` (default, zero-shuffle); `PowerIteration` for ill-conditioned matrices (`κ > 1000`); `Adaptive` for experimental stability refinement.
+- **Small matrices fitting on driver (`<= 8192`):** `localInverse()`, `luInverse()`, or `svdInverse()`.
 
 ## Benchmarks
 
